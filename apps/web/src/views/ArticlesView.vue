@@ -13,6 +13,7 @@ import { api } from '../api/client'
 import { confirm, toast } from '../ui/feedback'
 import { usePermission } from '../composables/usePermission'
 import StatusTag from '../components/StatusTag.vue'
+import ArticleDetailDrawer from '../features/articles/ArticleDetailDrawer.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -82,6 +83,26 @@ const batchBusy = ref(false)
 const creating = ref(false)
 // contentItemId → 最新发布状态；status='none' 表示无发布任务（草稿）
 const publishStatusById = ref({})
+const detailArticle = ref(null)
+const detailOpen = computed(() => detailArticle.value !== null)
+
+function openDetail(row) {
+  detailArticle.value = row
+}
+
+function closeDetail() {
+  detailArticle.value = null
+}
+
+function openArticlePaper(row) {
+  closeDetail()
+  enterStudio(row)
+}
+
+function openArticlePublishing() {
+  closeDetail()
+  router.push({ name: 'publishing' })
+}
 
 const allSelected = computed(
   () => rows.value.length > 0 && selected.value.length === rows.value.length,
@@ -314,6 +335,14 @@ async function batchArchive(archived) {
 
 <template>
   <div class="page articles-page">
+    <ArticleDetailDrawer
+      :open="detailOpen"
+      :article="detailArticle"
+      :can-view-publishing="!publishDisabledReason"
+      @close="closeDetail"
+      @open-paper="openArticlePaper"
+      @open-publishing="openArticlePublishing"
+    />
     <section class="card articles-library" aria-label="稿件列表">
       <div class="articles-toolbar">
         <div class="articles-batch">
@@ -408,7 +437,7 @@ async function batchArchive(archived) {
                 <n-checkbox :checked="selected.includes(row.id)" :aria-label="`选择稿件 ${row.title}`" @update:checked="(checked) => toggleSelect(row.id, checked)" />
                 <span v-if="row.archived" class="articles-archived-tag">已归档</span>
               </div>
-              <button class="articles-card-title" type="button" @click="enterStudio(row)">{{ row.title }}</button>
+              <button class="articles-card-title" type="button" @click="openDetail(row)">{{ row.title }}</button>
               <div class="articles-card-meta"><span>v{{ row.versionNo || 1 }}</span><span>{{ dateLabel(row.updatedAt) }}</span></div>
               <div class="articles-card-actions">
                 <n-button size="tiny" quaternary :loading="rowBusyId === row.id" @click="enterStudio(row)">进入成稿台</n-button>
@@ -453,7 +482,7 @@ async function batchArchive(archived) {
                 />
               </td>
               <td class="articles-title-cell" :title="row.title">
-                <button class="articles-open" type="button" @click="enterStudio(row)">
+                <button class="articles-open" type="button" @click="openDetail(row)">
                   {{ row.title }}
                 </button>
                 <span v-if="row.archived" class="articles-archived-tag">已归档</span>

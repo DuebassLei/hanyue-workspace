@@ -51,6 +51,7 @@ from .modules import (
     studio_publish,
     style_presets,
     topics,
+    topic_ideas,
     wechat_mp,
     workspaces,
 )
@@ -155,6 +156,7 @@ for module in (
     image_studio_batch_recovery,
     ai_content,
     hot_topics,
+    topic_ideas,
     publishing,
     platform_auth,
     wechat_mp,

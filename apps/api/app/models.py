@@ -860,6 +860,27 @@ class AppSetting(Base, TimestampMixin):
     value: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
+class TopicIdea(Base, TimestampMixin):
+    """用户维护的长期选题，不含热点评分或采集来源。"""
+
+    __tablename__ = "topic_ideas"
+    __table_args__ = (
+        Index("ix_topic_ideas_owner_workspace_updated", "owner_user_id", "workspace_id", "updated_at", "id"),
+        Index("ix_topic_ideas_owner_status_updated", "owner_user_id", "status", "updated_at", "id"),
+        Index("ix_topic_ideas_owner_favorite_updated", "owner_user_id", "favorite", "updated_at", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), index=True)
+    owner_user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    summary: Mapped[str] = mapped_column(Text, default="")
+    track: Mapped[str] = mapped_column(String(64), default="")
+    tags: Mapped[list] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(24), default="new", index=True)
+    favorite: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+
+
 # ---------------- 热点选题 ----------------
 #
 # 三个表的关系：hot_items 是「某平台某标题」的条目，hot_clusters 是「同一件事」

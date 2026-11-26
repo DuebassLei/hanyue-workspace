@@ -17,6 +17,7 @@ import HotClusterCard from '../features/hot/HotClusterCard.vue'
 import HotInspirationCard from '../features/hot/HotInspirationCard.vue'
 import HotOverviewDialog from '../features/hot/HotOverviewDialog.vue'
 import HotPlatformTabs from '../features/hot/HotPlatformTabs.vue'
+import TopicIdeasPane from '../features/topic-discovery/TopicIdeasPane.vue'
 import { usePermission } from '../composables/usePermission'
 
 const router = useRouter()
@@ -26,6 +27,7 @@ const route = useRoute()
 // 这两条是真实会 403 的路径，所以按按钮逐个判定，而不是让用户跳到 403 页再回来。
 const { disabledReason } = usePermission()
 
+const discoveryMode = ref('hot')
 const viewMode = ref('inspiration')
 const clusters = ref([])
 const summary = ref({})
@@ -288,6 +290,12 @@ onMounted(loadAll)
 
 <template>
   <div class="page">
+    <nav class="discovery-tabs" role="tablist" aria-label="选题发现视图">
+      <button type="button" role="tab" :aria-selected="discoveryMode === 'hot'" @click="discoveryMode = 'hot'">今日热点</button>
+      <button type="button" role="tab" :aria-selected="discoveryMode === 'ideas'" @click="discoveryMode = 'ideas'">长期选题</button>
+    </nav>
+
+    <div v-if="discoveryMode === 'hot'">
     <div class="hot-actions">
       <span class="hot-actions-hint">数据由定时任务采集；重算仅处理已入库条目，悬停分数条可查看证据。</span>
       <n-space :size="8">
@@ -423,10 +431,16 @@ onMounted(loadAll)
     <div v-if="!loading && clusters.length >= limit && limit < 200" class="hot-more">
       <n-button secondary size="small" @click="showMore">显示更多</n-button>
     </div>
+    </div>
+    <TopicIdeasPane v-else />
   </div>
 </template>
 
 <style scoped>
+.discovery-tabs { display: flex; width: fit-content; gap: 2px; padding: 3px; border: 1px solid var(--color-border); border-radius: 6px; background: var(--color-surface); }
+.discovery-tabs button { min-height: 34px; padding: 0 14px; border: 0; border-radius: 4px; background: transparent; color: var(--color-text-secondary); font: inherit; cursor: pointer; }
+.discovery-tabs button[aria-selected='true'] { background: var(--color-text); color: var(--color-surface); }
+.discovery-tabs button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 .hot-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; }
 .hot-actions-hint { color: var(--color-text-secondary); font-size: var(--font-xs); }
 .hot-filters {

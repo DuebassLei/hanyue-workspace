@@ -1,17 +1,38 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
 
 from fastapi import APIRouter, Query, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import exists, func, or_, select
 
 from .. import models, schemas
 from ..core import pagination
 from ..models import utcnow
 from ..core.deps import ApiError, CurrentUser, DbSession, default_workspace, not_found
+from ..services import article_workflow, quick_tools
 
 router = APIRouter(tags=["content"])
+
+
+class DeaiCandidateIn(schemas.CamelModel):
+    content_version_id: str = Field(min_length=1, max_length=32)
+    skill_ids: list[str] = Field(min_length=1, max_length=5)
+
+
+class DeaiCandidateOut(schemas.CamelModel):
+    original_version_id: str
+    candidate_body: str
+    suggestions: list[str]
+    audit: dict
+
+
+class DeaiAcceptIn(schemas.CamelModel):
+    original_version_id: str = Field(min_length=1, max_length=32)
+    candidate_body: str = Field(min_length=1, max_length=40000)
+    title: str | None = Field(default=None, max_length=200)
+    audit: dict | None = None
 
 
 def _version_out(version: models.ContentVersion) -> schemas.VersionOut:
@@ -369,12 +390,96 @@ def save_draft(
     return _item_out(item, db)
 
 
+@router.post(
+    "/content/{content_id}/deai-candidates",
+    response_model=DeaiCandidateOut,
+)
+async def create_deai_candidate(
+    content_id: str, payload: DeaiCandidateIn, user: CurrentUser, db: DbSession
+) -> DeaiCandidateOut:
+    item = db.get(models.ContentItem, content_id)
+    if not item or item.owner_user_id != user.id:
+        raise not_found("稿件")
+    version = db.get(models.ContentVersion, payload.content_version_id)
+    if not version or version.content_item_id != item.id:
+        raise not_found("稿件版本")
+    result = await quick_tools.deai_candidate(db, user.id, version.body, payload.skill_ids)
+    return DeaiCandidateOut(
+        original_version_id=version.id,
+        candidate_body=result["candidate_body"],
+        suggestions=result["suggestions"],
+        audit=result["audit"],
+    )
+
+
+@router.post(
+    "/content/{content_id}/deai-candidates/accept",
+    response_model=schemas.VersionOut,
+    status_code=201,
+)
+def accept_deai_candidate(
+    content_id: str, payload: DeaiAcceptIn, user: CurrentUser, db: DbSession
+) -> schemas.VersionOut:
+    item = db.scalar(
+        select(models.ContentItem)
+        .where(models.ContentItem.id == content_id, models.ContentItem.owner_user_id == user.id)
+        .with_for_update()
+    )
+    if not item:
+        raise not_found("稿件")
+    original = db.scalar(
+        select(models.ContentVersion).where(
+            models.ContentVersion.id == payload.original_version_id,
+            models.ContentVersion.content_item_id == item.id,
+        )
+    )
+    if not original:
+        raise not_found("稿件版本")
+    candidate_body = payload.candidate_body.strip()
+    if not candidate_body:
+        raise ApiError("invalid_input", "候选正文不能为空", 422)
+    audit = quick_tools.audit_deai(
+        original.body, candidate_body, article_workflow.load_lexicon(db)
+    )
+    summary = json.dumps({"deaiAudit": audit}, ensure_ascii=False, separators=(",", ":"))
+    if len(summary) > 12000:
+        audit["hits"] = audit["hits"][:5]
+        audit["hitsTruncated"] = True
+        summary = json.dumps({"deaiAudit": audit}, ensure_ascii=False, separators=(",", ":"))
+    max_no = db.scalar(
+        select(func.max(models.ContentVersion.version_no)).where(
+            models.ContentVersion.content_item_id == item.id
+        )
+    )
+    version = models.ContentVersion(
+        content_item_id=item.id,
+        version_no=(max_no or 0) + 1,
+        parent_version_id=original.id,
+        source_type="deai",
+        title=payload.title or original.title or item.title,
+        body=candidate_body,
+        summary=summary,
+    )
+    db.add(version)
+    db.flush()
+    item.current_version_id = version.id
+    if payload.title:
+        item.title = payload.title
+    item.status = "draft"
+    db.commit()
+    return _version_out(version)
+
+
 @router.post("/content/{content_id}/versions", response_model=schemas.VersionOut, status_code=201)
 def create_version(
     content_id: str, payload: schemas.VersionIn, user: CurrentUser, db: DbSession
 ) -> schemas.VersionOut:
-    item = db.get(models.ContentItem, content_id)
-    if not item or item.owner_user_id != user.id:
+    item = db.scalar(
+        select(models.ContentItem)
+        .where(models.ContentItem.id == content_id, models.ContentItem.owner_user_id == user.id)
+        .with_for_update()
+    )
+    if not item:
         raise not_found("稿件")
     max_no = db.scalar(
         select(func.max(models.ContentVersion.version_no)).where(
