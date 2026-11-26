@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.parity.brand_normalization import normalize_reference_brand
+
 HERE = Path(__file__).parent
 PARITY = HERE / 'parity'
 CORPUS = PARITY / 'corpus'
@@ -188,6 +190,7 @@ def test_pixel_parity():
             failures = []
             for case in cases:
                 cid = case['id']
+                ref[cid] = normalize_reference_brand(ref[cid])
                 if ref.get(cid) != py.get(cid):
                     failures.append(f'[{cid}] HTML 不一致，像素对比无意义')
                     continue

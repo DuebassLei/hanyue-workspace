@@ -308,6 +308,39 @@ def _capture_enqueue(monkeypatch):
     return captured
 
 
+def _capture_submission(monkeypatch):
+    from app.services import image_job_submission
+
+    captured = {}
+    original = image_job_submission.submit
+
+    def spy(db, **kwargs):
+        captured.update(kwargs)
+        return original(db, **kwargs)
+
+    monkeypatch.setattr(image_job_submission, "submit", spy)
+    return captured
+
+
+def test_character_explicit_ratio_validated_before_queue(client, monkeypatch):
+    from app.services import image_provider
+
+    headers = login(client, "char-exact-ratio")
+    role = make_character(client, headers, _asset(client, headers))
+    captured = _capture_enqueue(monkeypatch)
+    monkeypatch.setattr(image_provider, "resolve_image_provider", lambda db, user, model: {"supportedImageSizes": {"5:4": "1250x1000"}} if model == "chosen" else None)
+    url = f"/api/v1/characters/{role['id']}/images/generate"
+    rejected = client.post(url, json={"modelId": "chosen", "aspectRatio": "3:4"}, headers=headers)
+    assert rejected.status_code == 400
+    assert rejected.json()["code"] == "unsupported_aspect_ratio"
+    assert not captured
+    accepted = client.post(url, json={"modelId": "chosen", "aspectRatio": "5:4"}, headers=headers)
+    assert accepted.status_code == 202, accepted.text
+    assert captured["payload"]["aspectRatio"] == "5:4"
+    assert captured["payload"]["exactAspect"] is True
+    assert captured["payload"]["modelId"] == "chosen"
+
+
 def test_prompt_template_is_deterministic_and_whitelisted():
     from app.services.character_images import build_prompt
 
@@ -359,6 +392,81 @@ def test_generate_without_anchor_is_text_to_image(client, monkeypatch):
     assert response.json()["anchored"] is False
     assert "referenceAssetIds" not in captured["payload"]
     assert captured["payload"]["prompt"] == "自定义提示词"
+
+
+def test_character_image_submission_preserves_job_contract(client, monkeypatch):
+    """角色生图走公共提交边界，但 queue/kind/payload 必须与旧 enqueue 逐字段一致。"""
+    from app import models
+    from app.core.db import SessionLocal
+
+    headers = login(client, "char-submit-contract")
+    front = _asset(client, headers)
+    role = make_character(client, headers, front)
+    captured = _capture_submission(monkeypatch)
+
+    response = client.post(
+        f"/api/v1/characters/{role['id']}/images/generate",
+        json={"angle": "side", "style": "manga"}, headers=headers,
+    )
+    assert response.status_code == 202, response.text
+    assert captured["kind"] == "character.image"
+    assert "transactional" not in captured  # 保持原有 enqueue（commit + dispatch）语义
+
+    payload = captured["payload"]
+    assert set(payload) == {
+        "prompt", "aspectRatio", "count", "characterId", "characterAngle",
+        "workspaceId", "referenceAssetIds",
+    }
+    assert payload["aspectRatio"] == "3:4"
+    assert "exactAspect" not in payload
+    assert payload["count"] == 1
+    assert payload["characterId"] == role["id"]
+    assert payload["characterAngle"] == "side"
+    assert payload["referenceAssetIds"] == [front]
+    assert payload["workspaceId"]
+
+    session = SessionLocal()
+    try:
+        job = session.get(models.BackgroundJob, response.json()["jobId"])
+        assert job.queue == "ai-image" and job.kind == "character.image"
+        assert job.owner_user_id == captured["owner_user_id"]
+        assert job.payload == payload
+        assert job.status == "queued"
+    finally:
+        session.close()
+
+
+def test_character_image_submission_failure_leaves_no_job(client, monkeypatch):
+    """提交边界失败要原样上抛；已提交的候选位保持 queued 且不伪造 jobId。"""
+    from sqlalchemy import select
+
+    from app import models
+    from app.core.db import SessionLocal
+    from app.services import image_job_submission
+
+    headers = login(client, "char-submit-failure")
+    role = make_character(client, headers, _asset(client, headers))
+
+    def boom(db, **kwargs):
+        raise RuntimeError("queue unavailable")
+
+    monkeypatch.setattr(image_job_submission, "submit", boom)
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        client.post(
+            f"/api/v1/characters/{role['id']}/images/generate",
+            json={"angle": "front"}, headers=headers,
+        )
+
+    session = SessionLocal()
+    try:
+        row = session.get(models.Character, role["id"])
+        assert len(row.pending_images) == 1
+        pending = row.pending_images[0]
+        assert pending["status"] == "queued" and pending["jobId"] is None
+        jobs = session.scalars(select(models.BackgroundJob)).all()
+        assert not [job for job in jobs if (job.payload or {}).get("characterId") == role["id"]]
+    finally:
+        session.close()
 
 
 def test_accept_promotes_first_image_to_primary(client, monkeypatch):
@@ -546,6 +654,7 @@ def test_character_image_job_success_writes_pending(client, monkeypatch):
         image_provider, "generate_images",
         lambda db, uid, **kwargs: [(_tiny_png(), "image/png")],
     )
+    monkeypatch.setattr(image_provider, "provider_supports_edits", lambda *args: True)
     job_runner.run_job(queued["jobId"])
 
     session = SessionLocal()

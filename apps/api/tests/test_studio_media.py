@@ -201,13 +201,13 @@ def test_cover_generate_enqueues_and_marks_running(client, monkeypatch):
     assert payload["prompt"] == "抽象几何封面"
 
 
-def test_custom_ratio_is_exact_for_cover_and_does_not_change_inline(client, monkeypatch):
+def test_custom_ratio_is_exact_for_cover_and_inline(client, monkeypatch):
     from app.services import image_provider
 
     headers, article, _uid = _client_with_article(client, "media-cover-custom-ratio")
     _provider(monkeypatch, True)
     monkeypatch.setattr(image_provider, "resolve_image_provider", lambda *args: {
-        "modelCode": "test", "supportedImageSizes": {"5:4": "1250x1000"},
+        "modelId": "model-a", "modelCode": "test", "supportedImageSizes": {"5:4": "1250x1000"},
     })
     calls = _fake_enqueue(monkeypatch)
     cover_url = _article_url(article["id"], "cover/generate")
@@ -221,12 +221,18 @@ def test_custom_ratio_is_exact_for_cover_and_does_not_change_inline(client, monk
     assert cover.json()["cover"]["aspectRatio"] == "5:4"
     assert calls[0]["payload"]["aspectRatio"] == "5:4"
     assert calls[0]["payload"]["exactAspect"] is True
+    assert calls[0]["payload"]["modelId"] == "model-a"
 
     block_id = article["blocks"][0]["id"]
     inline = client.post(_article_url(article["id"], "inline/generate"), json={"blockId": block_id, "aspectRatio": "5:4"}, headers=headers)
-    assert inline.status_code == 400
-    assert inline.json()["code"] == "invalid_aspect_ratio"
-    assert len(calls) == 1
+    assert inline.status_code == 200, inline.text
+    assert calls[1]["payload"]["aspectRatio"] == "5:4"
+    assert calls[1]["payload"]["exactAspect"] is True
+    assert calls[1]["payload"]["modelId"] == "model-a"
+    unsupported_inline = client.post(_article_url(article["id"], "inline/generate"), json={"blockId": block_id, "aspectRatio": "10:8"}, headers=headers)
+    assert unsupported_inline.status_code == 400
+    assert unsupported_inline.json()["code"] == "unsupported_aspect_ratio"
+    assert len(calls) == 2
 
 
 def test_cover_generate_defaults_prompt_from_title_and_body(client, monkeypatch):

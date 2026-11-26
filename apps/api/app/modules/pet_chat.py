@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, Query
 from .. import schemas
 from ..core.deps import ApiError, CurrentUser, DbSession, not_found
 from ..core.rbac import require_permission
-from ..services import ai_gateway, pet_conversation_service
+from ..services import ai_gateway, pet_conversation_service, studio_pipeline
 
 router = APIRouter(tags=["pet"], dependencies=[require_permission("studio.use")])
 
@@ -28,6 +28,7 @@ def _validate_model(db, user_id, model_id):
 async def start_pet_conversation(
     payload: schemas.PetConversationIn, user: CurrentUser, db: DbSession
 ) -> schemas.PetConversationOut:
+    studio_pipeline.ensure_user_styles(db, user.id)
     service = pet_conversation_service.PetConversationService(db)
     conv = service.get_or_create_conversation(user.id, payload.studio_article_id)
     _validate_model(db, user.id, payload.model_id)
@@ -43,6 +44,7 @@ async def start_pet_conversation(
 async def send_pet_message(
     conversation_id: str, payload: schemas.PetMessageIn, user: CurrentUser, db: DbSession
 ) -> schemas.PetConversationOut:
+    studio_pipeline.ensure_user_styles(db, user.id)
     repo = pet_conversation_service.PetConversationRepository(db)
     conv = repo.get_conversation(conversation_id, user.id)
     if not conv:

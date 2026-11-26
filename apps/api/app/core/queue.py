@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, update
 
@@ -40,6 +40,218 @@ def _as_utc(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+# 批量生图任务的执行租约。租约起点是领取时刻（started_at），由 worker 心跳
+# （刷新 updated_at）续约；没有心跳就到期，到期只给所有者「确认终止」的权限，
+# 不触发自动回收，也不重放供应商请求。
+BATCH_LEASE_EXPIRED_CODE = "lease_expired"
+_BATCH_JOB_NOT_FOUND = "not_found"
+_BATCH_JOB_NOT_BATCH = "not_batch"
+_BATCH_JOB_NOT_RUNNING = "not_running"
+_BATCH_JOB_LEASE_ACTIVE = "lease_active"
+_BATCH_JOB_FENCED = "conflict"
+_BATCH_JOB_FAILED = "failed"
+
+
+def is_batch_image_job(job: models.BackgroundJob) -> bool:
+    """只有实验性生图工作台的批量成员才走租约终止语义。"""
+    return job.queue == "ai-image" and bool(
+        (job.payload or {}).get("studioSnapshot", {}).get("batchId")
+    )
+
+
+def batch_lease_expires_at(
+    job: models.BackgroundJob, *, lease_seconds: int | None = None
+) -> datetime | None:
+    """批量任务的租约截止时间；非批量任务或尚未领取时返回 None。
+
+    起点取领取时刻与最近一次心跳（`updated_at`）中较晚者：worker 还活着就会
+    持续续约，进程崩溃后心跳停止，租约按最后一个心跳自然到期。
+    """
+    if not is_batch_image_job(job):
+        return None
+    started = _as_utc(job.started_at)
+    if started is None:
+        return None
+    heartbeat = _as_utc(job.updated_at)
+    base = max(started, heartbeat) if heartbeat is not None else started
+    if lease_seconds is None:
+        from .config import get_settings
+
+        lease_seconds = get_settings().job_lease_seconds
+    return base + timedelta(seconds=max(1, int(lease_seconds)))
+
+
+def batch_lease_expired(
+    job: models.BackgroundJob,
+    *,
+    lease_seconds: int | None = None,
+    now: datetime | None = None,
+) -> bool:
+    """租约是否已经过期。缺少 started_at 的任务无法证明租约，视为未过期。"""
+    expires_at = batch_lease_expires_at(job, lease_seconds=lease_seconds)
+    if expires_at is None:
+        return False
+    current = _as_utc(now) or datetime.now(timezone.utc)
+    return current >= expires_at
+
+
+def mark_batch_job_failed_if_lease_expired(
+    db,
+    job_id: str,
+    *,
+    owner_user_id: str,
+    lease_seconds: int | None = None,
+) -> str:
+    """所有者在租约到期后手工终止卡住的批量任务。
+
+    CAS 条件（status=running 且 started_at 未变）同时充当栅栏：真的在跑的
+    worker 仍持有同一份 started_at，但状态已被改成 failed 后会自行放弃；
+    这里绝不 requeue、不重放、不调用供应商。
+    返回值：failed / lease_active / not_running / not_batch / not_found / conflict。
+    """
+    job = db.scalars(
+        select(models.BackgroundJob)
+        .where(models.BackgroundJob.id == job_id)
+        .with_for_update()
+    ).first()
+    if job is None or job.owner_user_id != owner_user_id:
+        return _BATCH_JOB_NOT_FOUND
+    if not is_batch_image_job(job):
+        return _BATCH_JOB_NOT_BATCH
+    if job.status != "running":
+        return _BATCH_JOB_NOT_RUNNING
+    if not batch_lease_expired(job, lease_seconds=lease_seconds):
+        return _BATCH_JOB_LEASE_ACTIVE
+
+    changed = db.execute(
+        update(models.BackgroundJob)
+        .where(
+            models.BackgroundJob.id == job.id,
+            models.BackgroundJob.owner_user_id == owner_user_id,
+            models.BackgroundJob.status == "running",
+            models.BackgroundJob.started_at == job.started_at,
+            # 读到的 updated_at 与写入时必须一致：若 worker 恰好在两次查询之间
+            # 心跳续约，CAS 失败并让所有者重试，绝不误杀仍在执行的任务。
+            models.BackgroundJob.updated_at == job.updated_at,
+        )
+        .values(
+            status="failed",
+            error_code=BATCH_LEASE_EXPIRED_CODE,
+            error_message="任务租约已过期，所有者已确认终止；供应商结果请人工核实",
+            completed_at=datetime.now(timezone.utc),
+        )
+    ).rowcount
+    db.commit()
+    return _BATCH_JOB_FAILED if changed == 1 else _BATCH_JOB_FENCED
+
+
+def heartbeat_batch_job(job_id: str, *, started_at=None) -> bool:
+    """刷新运行中批量任务的 updated_at，作为执行租约心跳。
+
+    只有仍持有同一 `started_at` 且状态为 running 的 worker 能续约；返回 False
+    表示任务已被终止、已被其他执行者领取或已结束，调用方应停止心跳。
+    心跳写入失败（如数据库短暂锁竞争）由调用方记录并继续，绝不把任务判失败。
+    """
+    with SessionLocal() as db:
+        stmt = update(models.BackgroundJob).where(
+            models.BackgroundJob.id == job_id,
+            models.BackgroundJob.status == "running",
+        )
+        if started_at is not None:
+            stmt = stmt.where(models.BackgroundJob.started_at == started_at)
+        changed = db.execute(
+            stmt.values(updated_at=datetime.now(timezone.utc))
+        ).rowcount
+        db.commit()
+        return changed == 1
+
+
+_BATCH_DISPATCH_GUARD = threading.Lock()
+_BATCH_DISPATCH_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _batch_dispatch_lock(batch_id: str) -> threading.Lock:
+    with _BATCH_DISPATCH_GUARD:
+        return _BATCH_DISPATCH_LOCKS.setdefault(batch_id, threading.Lock())
+
+
+def image_batch_concurrency() -> int:
+    from .config import get_settings
+
+    return max(1, int(get_settings().image_batch_concurrency))
+
+
+def _batch_member_jobs(db, batch_id: str) -> list[models.BackgroundJob]:
+    """按提交顺序返回批次成员的任务行；已被删除的成员直接跳过。"""
+    batch = db.get(models.ImageStudioBatch, batch_id)
+    if batch is None:
+        return []
+    ids = [
+        item.get("jobId")
+        for item in (batch.jobs or [])
+        if isinstance(item, dict) and item.get("jobId")
+    ]
+    if not ids:
+        return []
+    rows = db.scalars(
+        select(models.BackgroundJob).where(models.BackgroundJob.id.in_(ids))
+    ).all()
+    by_id = {row.id: row for row in rows}
+    return [by_id[job_id] for job_id in ids if job_id in by_id]
+
+
+def dispatch_batch_members(
+    batch_id: str, *, exclude: set[str] | None = None
+) -> list[str]:
+    """把批次内排队成员补投到并发上限为止，返回本次实际投递的 jobId。
+
+    空闲槽数 = 批次并发上限 - 活跃成员数。`exclude` 用于排除刚刚落定、正在
+    释放自己槽位的那个成员（它还留在进程内在跑集合里，算进去会让批次少补一个）。
+    投递在进程内锁下完成，两个并发调用不会重复占用同一个槽位。
+    """
+    exclude = set(exclude or ())
+    with _batch_dispatch_lock(batch_id):
+        with SessionLocal() as db:
+            members = _batch_member_jobs(db, batch_id)
+            if not members:
+                return []
+            with _INFLIGHT_LOCK:
+                # 已落定（成功/失败/取消）的成员即使线程还没完全退出也不再占槽：
+                # 所有者手工终止的僵尸任务正是靠这一点把槽位让给下一个成员。
+                inflight = {
+                    row.id
+                    for row in members
+                    if row.id in _INFLIGHT and row.status in ("queued", "running")
+                }
+            active = {row.id for row in members if row.status == "running"} | inflight
+            room = image_batch_concurrency() - len(active - exclude)
+            if room <= 0:
+                return []
+            queued = [
+                row.id
+                for row in members
+                if row.status == "queued" and row.id not in inflight and row.id not in exclude
+            ][:room]
+        dispatched: list[str] = []
+        for job_id in queued:
+            try:
+                if dispatch(job_id, batch=True):
+                    dispatched.append(job_id)
+            except Exception:  # 单个成员投递失败不影响其余成员，恢复扫描会补投
+                logger.exception("批量成员 %s 投递失败，等待恢复扫描", job_id)
+        return dispatched
+
+
+def resume_batch_job(job_id: str) -> None:
+    """批量成员落定（成功、失败、取消或失去租约）后补投下一个排队成员。"""
+    with SessionLocal() as db:
+        job = db.get(models.BackgroundJob, job_id)
+        snapshot = (job.payload or {}).get("studioSnapshot") if job else None
+        batch_id = (snapshot or {}).get("batchId")
+    if batch_id:
+        dispatch_batch_members(batch_id, exclude={job_id})
 
 
 def backend_name() -> str:
@@ -98,17 +310,19 @@ def enqueue(
     return job.id
 
 
-def dispatch(job_id: str, *, from_recovery: bool = False) -> bool:
+def dispatch(job_id: str, *, from_recovery: bool = False, batch: bool = False) -> bool:
     """投递一个 jobId；Redis 模式用 SETNX 去重，返回是否真的投递。"""
     if backend_name() == "redis":
         try:
             client = _redis_client()
-            # 已在队列中（或已投递）就不重复 rpush；领取成功后会删除该标记
-            if not client.set(_DEDUPE_PREFIX + job_id, "1", nx=True, ex=_DEDUPE_TTL):
-                if from_recovery:
-                    return False
-            client.rpush(QUEUE_KEY, job_id)
-            return True
+            # The marker and queue insertion must succeed atomically: otherwise a
+            # crash between SET and RPUSH hides a job for the marker's entire TTL.
+            return bool(client.eval(
+                "if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end "
+                "redis.call('RPUSH', KEYS[2], ARGV[1]) "
+                "redis.call('SET', KEYS[1], '1', 'EX', ARGV[2]) return 1",
+                2, _DEDUPE_PREFIX + job_id, QUEUE_KEY, job_id, 90 if batch else _DEDUPE_TTL,
+            ))
         except Exception as exc:  # 配置错误时明确告警并回退，绝不吞掉任务
             logger.warning("Redis 投递失败，回退本地线程池：%s", exc)
     with _INFLIGHT_LOCK:
@@ -228,10 +442,112 @@ def chain_busy(db, *, owner_user_id: str, group_key: str) -> bool:
     return True
 
 
+_RECOVERY_STOP = None
+_RECOVERY_THREAD = None
+_RECOVERY_LOCK = threading.Lock()
+
+
+def start_batch_recovery() -> None:
+    """Periodically recover committed batch and sticker jobs awaiting dispatch."""
+    global _RECOVERY_THREAD, _RECOVERY_STOP
+    with _RECOVERY_LOCK:
+        if _RECOVERY_THREAD and _RECOVERY_THREAD.is_alive():
+            return
+        stop = threading.Event()
+        _RECOVERY_STOP = stop
+        def loop():
+            while not stop.wait(30):
+                for scan in (recover_batch_pending, recover_sticker_pending):
+                    try:
+                        scan()
+                    except Exception:
+                        logger.exception("Image recovery scan %s failed", scan.__name__)
+        _RECOVERY_THREAD = threading.Thread(target=loop, name="image-batch-recovery", daemon=True)
+        _RECOVERY_THREAD.start()
+
+
+def stop_batch_recovery() -> None:
+    global _RECOVERY_THREAD, _RECOVERY_STOP
+    with _RECOVERY_LOCK:
+        if _RECOVERY_STOP:
+            _RECOVERY_STOP.set()
+        if _RECOVERY_THREAD:
+            _RECOVERY_THREAD.join(timeout=5)
+            if not _RECOVERY_THREAD.is_alive():
+                _RECOVERY_THREAD = None
+                _RECOVERY_STOP = None
+
+
+def recover_batch_pending() -> int:
+    db = SessionLocal()
+    try:
+        rows = db.scalars(select(models.BackgroundJob).where(
+            models.BackgroundJob.status == "queued", models.BackgroundJob.started_at.is_(None),
+            models.BackgroundJob.kind == "image-generation",
+        )).all()
+        cutoff = datetime.now(timezone.utc).timestamp() - 60
+        batch_ids = {
+            (row.payload or {}).get("studioSnapshot", {}).get("batchId")
+            for row in rows
+            if (row.payload or {}).get("studioSnapshot", {}).get("batchId")
+            and _as_utc(row.created_at).timestamp() < cutoff
+        }
+    finally:
+        db.close()
+    # 每个批次按并发上限补投，而不是把所有排队成员一次性重投打回全并发。
+    return sum(len(dispatch_batch_members(batch_id)) for batch_id in batch_ids)
+
+
+def recover_sticker_pending() -> int:
+    """Retry old queued sticker jobs, selecting only the first member of each chain."""
+    cutoff = datetime.now(timezone.utc).timestamp() - 60
+    with SessionLocal() as db:
+        rows = db.scalars(select(models.BackgroundJob).where(
+            models.BackgroundJob.queue == "ai-image",
+            models.BackgroundJob.status.in_(("queued", "running")),
+        ).order_by(models.BackgroundJob.created_at, models.BackgroundJob.id)).all()
+        chains = {}
+        running = set()
+        singles = []
+        for row in rows:
+            payload = row.payload or {}
+            if not payload.get("stickerImageId"):
+                continue
+            key = payload.get(_STICKER_CHAIN_KEY)
+            if key:
+                if row.status == "running":
+                    running.add(key)
+                elif row.started_at is None:
+                    chains.setdefault(key, row)
+            elif row.status == "queued" and row.started_at is None:
+                singles.append(row)
+        eligible = singles + [row for key, row in chains.items() if key not in running]
+        ids = [row.id for row in eligible if _as_utc(row.created_at).timestamp() < cutoff]
+    return sum(1 for job_id in ids if _recover_sticker_dispatch(job_id))
+
+
+def _recover_sticker_dispatch(job_id: str) -> bool:
+    # BLPOP can remove the list item before the worker claims it in the DB.
+    # Atomically restore a missing item even if its old dedupe marker survives.
+    # A worker racing this scan still has to win the queued -> running CAS.
+    if backend_name() == "redis":
+        try:
+            return bool(_redis_client().eval(
+                "if redis.call('LPOS', KEYS[2], ARGV[1]) then return 0 end "
+                "redis.call('RPUSH', KEYS[2], ARGV[1]) "
+                "redis.call('SET', KEYS[1], '1', 'EX', ARGV[2]) return 1",
+                2, _DEDUPE_PREFIX + job_id, QUEUE_KEY, job_id, _DEDUPE_TTL,
+            ))
+        except Exception:
+            logger.exception("Sticker recovery Redis scan failed for %s", job_id)
+            return False
+    return dispatch(job_id, from_recovery=True)
+
+
 def recover_pending() -> int:
     """重投「已入队但尚未开始」的任务（断线恢复，设计 §6.6）。
 
-    线程池模式只处理本进程启动之前创建的任务，避免与本次 enqueue 叠加；
+    线程池模式处理启动前的任务和超过宽限期的批次任务；贴图任务另有周期扫描。
     Redis 模式由 SETNX 去重键保证不重复 rpush。
     贴图链成员不在这里全量补投——每链只投最早的一单，其余靠链式接力，
     否则重启会把一条串行链打回并发。
@@ -245,8 +561,24 @@ def recover_pending() -> int:
             )
         ).all()
         if backend_name() == "threadpool":
-            rows = [row for row in rows if _as_utc(row.created_at) < BOOT_TIME]
-        plain_ids = [row.id for row in rows if not (row.payload or {}).get(_STICKER_CHAIN_KEY)]
+            # Batch jobs may be committed but never dispatched if the process survives
+            # a dispatch failure. Retry them after a grace period; _INFLIGHT dedupes.
+            cutoff = datetime.now(timezone.utc).timestamp() - 60
+            rows = [row for row in rows if _as_utc(row.created_at) < BOOT_TIME or (
+                (row.payload or {}).get("studioSnapshot", {}).get("batchId")
+                and _as_utc(row.created_at).timestamp() < cutoff
+            )]
+        batch_ids = {
+            (row.payload or {}).get("studioSnapshot", {}).get("batchId")
+            for row in rows
+            if (row.payload or {}).get("studioSnapshot", {}).get("batchId")
+        }
+        plain_ids = [
+            row.id
+            for row in rows
+            if not (row.payload or {}).get(_STICKER_CHAIN_KEY)
+            and (row.payload or {}).get("studioSnapshot", {}).get("batchId") is None
+        ]
         chain_first: dict[str, str] = {}
         chain_has_running: set[str] = set()
         chain_rows = db.scalars(
@@ -268,17 +600,19 @@ def recover_pending() -> int:
         ids = plain_ids + [jid for key, jid in chain_first.items() if key not in chain_has_running]
     finally:
         db.close()
-    return sum(1 for job_id in ids if dispatch(job_id, from_recovery=True))
+    total = sum(1 for job_id in ids if dispatch(job_id, from_recovery=True))
+    # 批次成员按批次并发上限补投，而不是一次把整批重投。
+    for batch_id in batch_ids:
+        total += len(dispatch_batch_members(batch_id))
+    return total
 
 
 def recover_stale_running(lease_seconds: int | None = None) -> int:
     """回收执行中进程崩溃遗留的 running 任务。
 
-    超过租约未推进的任务：未达重试上限则回到 queued（由随后的 recover_pending 统一投递），
-    已达上限直接标 failed（明确 errorCode=worker_crashed），绝不永久卡在 running。
-
-    判活字段是 started_at：长任务在推进阶段时会心跳刷新 started_at，
-    因此「活着但慢」不会被误杀；真僵尸不心跳，照常回收。
+    普通任务超过租约后重试或标记失败。贴图及生图批次供应商调用的结果未知，
+    不自动重放或改变 running 状态；须由操作人员核实。
+    started_at 仅在部分任务阶段刷新，不能作为所有供应商调用的可靠判活。
     """
     from .config import get_settings
 
@@ -301,6 +635,12 @@ def recover_stale_running(lease_seconds: int | None = None) -> int:
                 cutoff = now - default_lease
             started = _as_utc(row.started_at)
             if started is None or started.timestamp() > cutoff:
+                continue
+            if ((row.payload or {}).get("studioSnapshot", {}).get("batchId")
+                    or (row.payload or {}).get("stickerImageId")):
+                # No reliable lease heartbeat/fencing exists for provider calls.
+                # A slow live worker and a dead worker are indistinguishable: leave
+                # it running for operator reconciliation, never replay or invalidate.
                 continue
             if row.kind == "wechat_draft":
                 # A crashed draft/add may already exist remotely; replay is unsafe.

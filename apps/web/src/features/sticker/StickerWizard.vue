@@ -32,6 +32,9 @@ const imageProviders = ref([])
 const imageModelId = ref('')
 const imageModelsLoading = ref(false)
 const imageModelOptions = computed(() => providerOptions(imageProviders.value))
+const imageAspectRatio = ref(null)
+const imageSettingsSaving = ref(false)
+const imageAspectOptions = computed(() => Object.keys(imageProviders.value.find((item) => (item.modelId || '') === imageModelId.value)?.supportedImageSizes || {}).map((value) => ({ label: value, value })))
 
 let pollTimer = null
 let pollRounds = 0
@@ -130,17 +133,28 @@ function gotoStep(target) {
 
 let booted = false
 
-async function onImageModelChange(value) {
-  imageModelId.value = value
+async function saveImageSettings(modelId, aspectRatio) {
   if (!detail.value?.id) return
+  imageSettingsSaving.value = true
   try {
-    const updated = await api.patch(`/stickers/${detail.value.id}/image-model`, {
-      modelId: value || null,
-    })
-    detail.value = { ...detail.value, imageModelId: updated.imageModelId || null }
+    const updated = await api.patch(`/stickers/${detail.value.id}/image-model`, { modelId: modelId || null, aspectRatio })
+    detail.value = updated
+    imageModelId.value = updated.imageModelId || ''
+    imageAspectRatio.value = updated.imageAspectRatio || null
   } catch (err) {
-    error.value = `生图模型保存失败：${err.message}`
+    error.value = `生图设置保存失败：${err.message}`
+  } finally {
+    imageSettingsSaving.value = false
   }
+}
+
+function onImageModelChange(value) {
+  // 模型变化时清除旧比例，不假定不同模型的尺寸契约相同。
+  saveImageSettings(value, null)
+}
+
+function onImageAspectChange(value) {
+  saveImageSettings(imageModelId.value, value)
 }
 
 async function boot() {
@@ -163,7 +177,8 @@ async function boot() {
       step.value = (full.images || []).length ? 3 : 1
       if (isGenerating(full)) startPolling()
     }
-    imageModelId.value = resolveSelectedModelId(imageProviders.value, full?.imageModelId || '')
+    imageModelId.value = full?.imageModelId || (full ? '' : resolveSelectedModelId(imageProviders.value, ''))
+    imageAspectRatio.value = full?.imageAspectRatio || null
   } catch (err) {
     error.value = err.message
   } finally {
@@ -338,13 +353,19 @@ onBeforeUnmount(stopPolling)
         :value="imageModelId"
         :options="imageModelOptions"
         :loading="imageModelsLoading"
-        :disabled="busy || !imageModelOptions.length || isGenerating(detail)"
+        :disabled="busy || imageSettingsSaving || !imageModelOptions.length || isGenerating(detail)"
         :consistent-menu-width="false"
         placeholder="没有可用的生图模型"
         aria-label="选择本集生图模型"
         @update:value="onImageModelChange"
       />
-      <small>{{ imageModelOptions.length ? '锚点、补图和重试都用这个模型。' : '还没有可用的生图模型。到设置里启用带生图能力的连接后再来。' }}</small>
+      <small>{{ imageModelOptions.length ? '锚点、补图和重试都用这个模型。切换模型会清除已选比例，请重新选择。' : '还没有可用的生图模型。到设置里启用带生图能力的连接后再来。' }}</small>
+      <small v-if="imageModelId && !imageModelOptions.some((item) => item.value === imageModelId)">原模型已不可用，请选择新模型。</small>
+    </label>
+    <label v-if="detail" class="field wizard-model">
+      <span>图片比例</span>
+      <n-select :value="imageAspectRatio" :options="imageAspectOptions" clearable placeholder="未选择：沿用原有 3:4 行为" :disabled="busy || imageSettingsSaving || isGenerating(detail) || !imageAspectOptions.length" aria-label="贴图比例" @update:value="onImageAspectChange" />
+      <small>只列出模型登记的精确比例；未选择时保留旧版默认行为。{{ !imageAspectOptions.length ? '当前模型没有登记精确尺寸。' : '' }}</small>
     </label>
 
     <n-steps :current="step" :status="stepStatus" size="small">

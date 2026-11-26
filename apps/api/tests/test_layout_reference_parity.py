@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from app.services.wechat_layout_engine import STYLES, SVG_CARD_KINDS, THEMES
+from tests.parity.brand_normalization import normalize_reference_brand
 
 HERE = Path(__file__).parent
 PARITY = HERE / 'parity'
@@ -113,6 +114,7 @@ def parity_result(tmp_path_factory) -> dict[str, tuple[str, str]]:
 def test_reference_parity(parity_result):
     failed = []
     for cid, (node, py) in parity_result.items():
+        node = normalize_reference_brand(node)
         if node != py:
             _, ctx = _first_diff(node, py)
             failed.append(f'[{cid}]\n{ctx}')
@@ -296,6 +298,7 @@ def _load_banner(path: Path) -> dict[str, tuple[str, list]]:
 def test_banner_reference_parity(banner_parity_result):
     failed = []
     for cid, (node_html, node_issues, py_html, py_issues) in banner_parity_result.items():
+        node_html = normalize_reference_brand(node_html)
         if node_html != py_html:
             _, ctx = _first_diff(node_html, py_html)
             failed.append(f'[{cid}] html\n{ctx}')

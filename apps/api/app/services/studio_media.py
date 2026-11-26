@@ -13,11 +13,10 @@ import uuid
 from datetime import datetime, timezone
 
 from .. import models
-from ..core import queue
 from ..core.config import get_settings
 from ..core.deps import ApiError, not_found
 from ..core.security import sign_asset_url
-from . import article_blocks as AB, image_provider, studio_repo, wechat_svg_cards
+from . import article_blocks as AB, image_job_submission, image_provider, studio_repo, wechat_svg_cards
 
 # 环境变量与界面文案共用一套口径：用户看到这句就知道去哪里补配置。
 PROVIDER_MISSING_MESSAGE = (
@@ -62,11 +61,7 @@ def _provider_available(db, user_id: str) -> bool:
 
 
 def _ratio(value: str | None, fallback: str) -> str:
-    ratio = (value or "").strip()
-    ratio = ratio or fallback
-    if ratio not in RATIOS:
-        raise ApiError("invalid_aspect_ratio", f"不支持的图片比例：{ratio}", status_code=400)
-    return ratio
+    return (value or "").strip() or fallback
 
 
 def image_capabilities(db, user_id: str) -> dict:
@@ -75,14 +70,25 @@ def image_capabilities(db, user_id: str) -> dict:
     return {
         "available": bool(provider),
         "modelCode": provider.get("modelCode") if provider else None,
+        "modelId": (provider.get("modelId") or "__env__") if provider else None,
         "ratios": [ratio for ratio in RATIOS if ratio in sizes] + [ratio for ratio in sizes if ratio not in RATIOS],
     }
 
 
-def _require_ratio(db, user_id: str, ratio: str) -> None:
+def _require_ratio(db, user_id: str, ratio: str) -> str | None:
     capabilities = image_capabilities(db, user_id)
     if ratio not in capabilities["ratios"]:
         raise ApiError("unsupported_aspect_ratio", f"当前模型未确认支持 {ratio} 比例；请选择已确认支持的比例，或在模型配置中登记精确尺寸。", status_code=400)
+    return capabilities.get("modelId")
+
+
+def require_model_ratio(db, user_id: str, model_id: str | None, ratio: str) -> str:
+    """Explicit ratios must match a confirmed size on the selected provider."""
+    ratio = ratio.strip()
+    provider = image_provider.resolve_image_provider(db, user_id, model_id)
+    if ratio not in image_provider.exact_image_sizes(provider):
+        raise ApiError("unsupported_aspect_ratio", f"当前模型未确认支持 {ratio} 比例，请在模型管理配置精确尺寸。", status_code=400)
+    return ratio
 
 
 def _asset_of(db, user_id: str, asset_id: str) -> models.Asset:
@@ -121,18 +127,18 @@ def _enqueue_image(
     prompt: str,
     purpose: str,
     aspect_ratio: str,
+    model_id: str | None = None,
 ) -> str:
     """入队生图任务；payload 与 modules/ai_images.create_image_generation 对齐。"""
-    return queue.enqueue(
+    return image_job_submission.submit(
         db,
         owner_user_id=user_id,
-        queue="ai-image",
-        kind="image-generation",
         payload={
             "prompt": prompt,
             "purpose": purpose,
             "aspectRatio": aspect_ratio,
             "exactAspect": True,
+            "modelId": model_id,
             "count": 1,
         },
     )
@@ -180,10 +186,10 @@ def generate_cover(db, row, data: dict, *, user_id: str, prompt: str | None, asp
         data["cover"] = {**base, "status": "failed", "error": PROVIDER_MISSING_MESSAGE}
         commit(db, row, data)
         raise ApiError("image_provider_unavailable", PROVIDER_MISSING_MESSAGE, status_code=400)
-    _require_ratio(db, user_id, ratio)
+    model_id = _require_ratio(db, user_id, ratio)
     try:
         job_id = _enqueue_image(
-            db, user_id=user_id, prompt=text, purpose="studio-cover", aspect_ratio=ratio
+            db, user_id=user_id, prompt=text, purpose="studio-cover", aspect_ratio=ratio, model_id=model_id
         )
     except Exception as exc:  # 入队失败（线程池关闭 / Redis 异常）也要留下可读的失败态
         db.rollback()
@@ -283,10 +289,10 @@ def generate_inline(
     text = (prompt or "").strip() or _default_inline_prompt(data, block)
     if not _provider_available(db, user_id):
         raise ApiError("image_provider_unavailable", PROVIDER_MISSING_MESSAGE, status_code=400)
-    _require_ratio(db, user_id, ratio)
+    model_id = _require_ratio(db, user_id, ratio)
     try:
         job_id = _enqueue_image(
-            db, user_id=user_id, prompt=text, purpose="studio-inline", aspect_ratio=ratio
+            db, user_id=user_id, prompt=text, purpose="studio-inline", aspect_ratio=ratio, model_id=model_id
         )
     except Exception as exc:
         db.rollback()

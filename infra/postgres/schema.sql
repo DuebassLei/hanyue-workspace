@@ -22,7 +22,7 @@
 -- 任一应用表已存在，全部结构迁移交给 init_db。
 SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')
-    AND c.relname IN ('agent_approvals', 'agent_events', 'agent_provider_connections', 'agent_runs', 'agent_sessions', 'agent_tool_calls', 'ai_generations', 'analysis_history', 'analysis_keywords', 'analysis_tasks', 'app_settings', 'article_blocks', 'article_revisions', 'assets', 'author_skill_distill_runs', 'author_skill_revisions', 'author_skills', 'background_jobs', 'calendar_entries', 'card_templates', 'characters', 'connected_accounts', 'content_assets', 'content_embeddings', 'content_items', 'content_versions', 'handdraw_colors', 'handdraw_library_meta', 'handdraw_styles', 'hot_clusters', 'hot_items', 'hot_rank_history', 'image_jobs', 'image_styles', 'menus', 'metric_snapshots', 'model_catalog_entries', 'model_connections', 'novel_aliases', 'novel_chapters', 'novel_characters', 'novel_projects', 'originality_analyses', 'originality_reports', 'permissions', 'pet_conversations', 'platform_access_tokens', 'platform_model_settings', 'platform_sync_jobs', 'platform_variants', 'prompt_rules', 'prompt_templates', 'publish_jobs', 'publish_records', 'rbac_audit_logs', 'review_comments', 'revoked_tokens', 'role_menus', 'role_permissions', 'roles', 'scheduled_script_versions', 'scheduled_scripts', 'scheduled_task_runs', 'scheduled_tasks', 'similarity_cache', 'skill_distillation_jobs', 'skill_registry_entries', 'skill_usage_logs', 'sticker_images', 'sticker_sets', 'storyboard_projects', 'storyboard_scenes', 'storyboard_shots', 'studio_articles', 'user_preferences', 'user_roles', 'users', 'week_reviews', 'workspace_skills', 'workspaces')) AS hanyue_existing_schema
+    AND c.relname IN ('agent_approvals', 'agent_events', 'agent_provider_connections', 'agent_runs', 'agent_sessions', 'agent_tool_calls', 'ai_generations', 'analysis_history', 'analysis_keywords', 'analysis_tasks', 'app_settings', 'article_blocks', 'article_revisions', 'assets', 'author_skill_distill_runs', 'author_skill_revisions', 'author_skills', 'background_jobs', 'calendar_entries', 'card_templates', 'characters', 'connected_accounts', 'content_assets', 'content_embeddings', 'content_items', 'content_versions', 'handdraw_colors', 'handdraw_library_meta', 'handdraw_styles', 'hot_clusters', 'hot_items', 'hot_rank_history', 'image_jobs', 'image_studio_batches', 'image_studio_drafts', 'image_studio_projects', 'image_studio_text_layouts', 'image_styles', 'menus', 'metric_snapshots', 'model_catalog_entries', 'model_connections', 'novel_aliases', 'novel_chapters', 'novel_characters', 'novel_projects', 'originality_analyses', 'originality_reports', 'permissions', 'pet_conversations', 'platform_access_tokens', 'platform_model_settings', 'platform_sync_jobs', 'platform_variants', 'prompt_rules', 'prompt_templates', 'publish_jobs', 'publish_records', 'rbac_audit_logs', 'review_comments', 'revoked_tokens', 'role_menus', 'role_permissions', 'roles', 'scheduled_script_versions', 'scheduled_scripts', 'scheduled_task_runs', 'scheduled_tasks', 'similarity_cache', 'skill_distillation_jobs', 'skill_registry_entries', 'skill_usage_logs', 'sticker_images', 'sticker_sets', 'storyboard_projects', 'storyboard_scenes', 'storyboard_shots', 'studio_articles', 'user_preferences', 'user_roles', 'users', 'week_reviews', 'workspace_skills', 'workspaces')) AS hanyue_existing_schema
 \gset
 \if :hanyue_existing_schema
 \echo '检测到已有应用表，跳过 schema.sql；请启动应用执行迁移。'
@@ -440,6 +440,20 @@ CREATE TABLE IF NOT EXISTS image_jobs (
 	FOREIGN KEY(owner_user_id) REFERENCES users (id)
 );
 
+-- image_studio_projects
+CREATE TABLE IF NOT EXISTS image_studio_projects (
+	id VARCHAR(32) NOT NULL,
+	owner_user_id VARCHAR(32) NOT NULL,
+	title VARCHAR(200) NOT NULL,
+	revision INTEGER NOT NULL,
+	pages JSONB NOT NULL,
+	shared_selections JSONB DEFAULT '{}' NOT NULL,
+	created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+	updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
+	PRIMARY KEY (id),
+	FOREIGN KEY(owner_user_id) REFERENCES users (id)
+);
+
 -- menus
 CREATE TABLE IF NOT EXISTS menus (
 	id VARCHAR(32) NOT NULL,
@@ -824,6 +838,33 @@ CREATE TABLE IF NOT EXISTS content_items (
 	FOREIGN KEY(owner_user_id) REFERENCES users (id)
 );
 
+-- image_studio_batches
+CREATE TABLE IF NOT EXISTS image_studio_batches (
+	id VARCHAR(32) NOT NULL,
+	owner_user_id VARCHAR(32) NOT NULL,
+	project_id VARCHAR(32) NOT NULL,
+	idempotency_key VARCHAR(128) NOT NULL,
+	fingerprint VARCHAR(64) NOT NULL,
+	jobs JSONB NOT NULL,
+	created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+	updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
+	PRIMARY KEY (id),
+	CONSTRAINT uq_image_studio_batch_owner_key UNIQUE (owner_user_id, idempotency_key),
+	FOREIGN KEY(owner_user_id) REFERENCES users (id),
+	FOREIGN KEY(project_id) REFERENCES image_studio_projects (id)
+);
+
+-- image_studio_drafts
+CREATE TABLE IF NOT EXISTS image_studio_drafts (
+	project_id VARCHAR(32) NOT NULL,
+	base_revision INTEGER NOT NULL,
+	revision INTEGER NOT NULL,
+	token VARCHAR(32) DEFAULT '' NOT NULL,
+	content JSONB NOT NULL,
+	PRIMARY KEY (project_id),
+	FOREIGN KEY(project_id) REFERENCES image_studio_projects (id) ON DELETE CASCADE
+);
+
 -- model_catalog_entries
 CREATE TABLE IF NOT EXISTS model_catalog_entries (
 	id VARCHAR(32) NOT NULL,
@@ -1038,6 +1079,17 @@ CREATE TABLE IF NOT EXISTS content_versions (
 	PRIMARY KEY (id),
 	CONSTRAINT uq_version_no UNIQUE (content_item_id, version_no),
 	FOREIGN KEY(content_item_id) REFERENCES content_items (id)
+);
+
+-- image_studio_text_layouts
+CREATE TABLE IF NOT EXISTS image_studio_text_layouts (
+	asset_id VARCHAR(32) NOT NULL,
+	owner_user_id VARCHAR(32) NOT NULL,
+	revision INTEGER NOT NULL,
+	layers JSONB NOT NULL,
+	PRIMARY KEY (asset_id),
+	FOREIGN KEY(asset_id) REFERENCES assets (id) ON DELETE CASCADE,
+	FOREIGN KEY(owner_user_id) REFERENCES users (id)
 );
 
 -- novel_aliases
@@ -1587,6 +1639,9 @@ CREATE INDEX IF NOT EXISTS ix_image_jobs_owner_user_id ON image_jobs (owner_user
 -- image_jobs.ix_image_jobs_status
 CREATE INDEX IF NOT EXISTS ix_image_jobs_status ON image_jobs (status);
 
+-- image_studio_projects.ix_image_studio_projects_owner_user_id
+CREATE INDEX IF NOT EXISTS ix_image_studio_projects_owner_user_id ON image_studio_projects (owner_user_id);
+
 -- menus.ix_menus_menu_key
 CREATE UNIQUE INDEX IF NOT EXISTS ix_menus_menu_key ON menus (menu_key);
 
@@ -1737,6 +1792,12 @@ CREATE INDEX IF NOT EXISTS ix_content_items_status ON content_items (status);
 -- content_items.ix_content_items_workspace_id
 CREATE INDEX IF NOT EXISTS ix_content_items_workspace_id ON content_items (workspace_id);
 
+-- image_studio_batches.ix_image_studio_batches_owner_user_id
+CREATE INDEX IF NOT EXISTS ix_image_studio_batches_owner_user_id ON image_studio_batches (owner_user_id);
+
+-- image_studio_batches.ix_image_studio_batches_project_id
+CREATE INDEX IF NOT EXISTS ix_image_studio_batches_project_id ON image_studio_batches (project_id);
+
 -- model_catalog_entries.ix_model_catalog_entries_connection_id
 CREATE INDEX IF NOT EXISTS ix_model_catalog_entries_connection_id ON model_catalog_entries (connection_id);
 
@@ -1829,6 +1890,9 @@ CREATE INDEX IF NOT EXISTS ix_agent_runs_workspace_id ON agent_runs (workspace_i
 
 -- content_versions.ix_content_versions_content_item_id
 CREATE INDEX IF NOT EXISTS ix_content_versions_content_item_id ON content_versions (content_item_id);
+
+-- image_studio_text_layouts.ix_image_studio_text_layouts_owner_user_id
+CREATE INDEX IF NOT EXISTS ix_image_studio_text_layouts_owner_user_id ON image_studio_text_layouts (owner_user_id);
 
 -- novel_aliases.ix_novel_aliases_project_id
 CREATE INDEX IF NOT EXISTS ix_novel_aliases_project_id ON novel_aliases (project_id);

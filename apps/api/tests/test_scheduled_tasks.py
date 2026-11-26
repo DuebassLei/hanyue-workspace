@@ -840,7 +840,11 @@ def test_digest_creates_drafts_and_dedupes(monkeypatch):
         draft = db.scalar(select_draft(db, user.id, "某大模型发布新版本"))
         assert draft is not None
         assert draft.workspace_id == workspace.id
-        assert draft.current_version_id
+        # 热点草稿与手动热点建稿共用无占位版本的契约；入档前只保留草稿字段。
+        assert draft.current_version_id is None
+        assert draft.draft_title == tech_high.title[:200]
+        assert draft.draft_body == ""
+        assert db.query(models.ContentVersion).filter_by(content_item_id=draft.id).count() == 0
 
         second = hot_topics.build_digest(
             db, user, workspace, tracks=["AI 与科技"], min_score=60, limit=5, create_drafts=True

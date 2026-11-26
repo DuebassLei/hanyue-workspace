@@ -58,6 +58,7 @@ def _out(data: dict) -> dict:
 
 
 def _article(db, user, article_id: str) -> models.StudioArticle:
+    SP.ensure_user_styles(db, user.id)
     row = studio_repo.get_article(db, article_id, owner_user_id=user.id)
     if not row:
         raise not_found("稿件")
@@ -93,12 +94,8 @@ def _busy(article_id: str) -> None:
         raise _fail("这篇文章还有任务在跑，等它结束再试。", 409)
 
 
-def _style_or_fail(style: str | None) -> str:
-    """风格档来自 styles 目录，选了不存在的档直接报错，不静默回落。"""
-    value = str(style or "").strip() or SP.DEFAULT_WRITER_STYLE
-    if not SP.has_writer_style(value):
-        raise _fail("写作风格不存在，刷新页面后重新选择。", 400)
-    return value
+def _style_or_fail(db, user, style: str | None) -> str:
+    return SP.resolve_writer_style(db, user.id, style)
 
 
 # ---------------- 质检凭据 ----------------
@@ -122,6 +119,7 @@ def _quality_public(db) -> dict:
 
 @router.get("/studio/state", response_model=schemas.StudioStateOut)
 def state(db: DbSession, user: CurrentUser, archived: bool = False):
+    styles = SP.user_writer_styles(db, user.id)
     rows = db.scalars(
         select(models.StudioArticle)
         .where(models.StudioArticle.owner_user_id == user.id, models.StudioArticle.archived == archived)
@@ -134,7 +132,7 @@ def state(db: DbSession, user: CurrentUser, archived: bool = False):
         banner_style = data.get("banner_style") or SP.DEFAULT_BANNER
         banner_ready = bool((data.get("banners") or {}).get(banner_style, {}).get("spec"))
         metas.append(AB.list_meta(data, banner_ready=banner_ready))
-    return {"articles": metas, "settings": _quality_public(db), "writer_styles": SP.writer_styles()}
+    return {"articles": metas, "settings": _quality_public(db), "writer_styles": styles}
 
 
 @router.get("/studio/settings", response_model=dict)
@@ -173,7 +171,7 @@ def update_settings(payload: schemas.StudioSettingsIn, db: DbSession, user: Curr
 @router.post("/studio/articles/new", response_model=schemas.StudioArticleOut)
 def create_article(payload: schemas.StudioNewIn, db: DbSession, user: CurrentUser):
     workspace = default_workspace(db, user)
-    style = _style_or_fail(payload.writer_style)
+    style = _style_or_fail(db, user, payload.writer_style)
     skill_prompt = author_skills.build_system_prompt(db, user.id, payload.skill_ids) if payload.draft and not payload.markdown.strip() else ""
     row = studio_repo.create(
         db,
@@ -229,6 +227,7 @@ def article_from_content(
     material 写进成稿台稿，创作小助手才有素材可写。已存在的稿若素材仍为空也会补写，
     已有素材不覆盖。
     """
+    SP.ensure_user_styles(db, user.id)
     _begin_sqlite_write(db)
     item = _owned_content_for_update(db, content_id, user.id)
     if item is None:
@@ -274,7 +273,7 @@ def article_from_content(
         topic=item.title or "",
         material=hot_material,
         markdown=body,
-        writer_style="tutorial",
+        writer_style=_style_or_fail(db, user, None),
     )
     # 记住来源稿件：下次再点「进入成稿台」就能命中上面那条已有分支
     row.content_item_id = content_id
@@ -635,7 +634,7 @@ def draft(
     _busy(article_id)
     # 带 style 就是「换风格重写」：先落风格再排队，任务读的是落库后的值
     if payload and payload.style:
-        style = _style_or_fail(payload.style)
+        style = _style_or_fail(db, user, payload.style)
         if style != data.get("writer_style"):
             data["writer_style"] = style
             AB.touch(data)
@@ -648,7 +647,7 @@ def draft(
 def set_writer_style(article_id: str, payload: schemas.StudioStyleIn, db: DbSession, user: CurrentUser):
     """只记风格，不触发写作。当前有任务在跑也允许切：任务已按旧档取好 prompt。"""
     row, data = _data(db, user, article_id)
-    style = _style_or_fail(payload.style)
+    style = _style_or_fail(db, user, payload.style)
     if style != (data.get("writer_style") or ""):
         data["writer_style"] = style
         AB.touch(data)

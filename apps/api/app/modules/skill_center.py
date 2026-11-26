@@ -26,6 +26,8 @@ def list_skills(
     db: DbSession,
     skill_type: str | None = Query(default=None, alias="type"),
 ) -> list[schemas.AuthorSkillOut]:
+    from ..services import studio_pipeline
+    studio_pipeline.ensure_user_styles(db, user.id)
     return [_out(skill) for skill in author_skills.list_skills(db, user.id, skill_type)]
 
 

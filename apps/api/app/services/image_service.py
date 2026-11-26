@@ -249,6 +249,6 @@ def human_size(size_bytes: int) -> str:
 
 def storage_path(root: Path, key: str) -> Path:
     path = (root / key).resolve()
-    if not str(path).startswith(str(root.resolve())):
+    if not path.is_relative_to(root.resolve()):
         raise ImageValidationError("非法存储路径")
     return path

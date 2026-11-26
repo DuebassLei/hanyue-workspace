@@ -14,7 +14,8 @@ import os
 
 import httpx
 from PIL import Image
-from sqlalchemy import select
+from sqlalchemy import JSON, String, cast, exists, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 
 from .. import models
 from ..core import ssrf
@@ -184,29 +185,55 @@ def provider_supports_edits(db, owner_user_id: str, model_id: str | None) -> boo
     True 明确支持 / False 探测后确认不支持 / None 还没探测过。
     环境变量供应商没有可写的 catalog 行，永远返回 None（每次现探）。
     """
-    if not model_id:
+    provider = resolve_image_provider(db, owner_user_id, model_id)
+    resolved_id = provider.get("modelId") if provider else None
+    if not resolved_id:
         return None
-    entry = db.get(models.ModelCatalogEntry, model_id)
+    entry = db.get(models.ModelCatalogEntry, resolved_id)
     if entry is None:
-        return None
-    connection = db.get(models.ModelConnection, entry.connection_id)
-    if not connection or connection.owner_user_id != owner_user_id:
         return None
     value = (entry.options or {}).get("supportsEdits")
     return value if isinstance(value, bool) else None
 
 
-def mark_edits_unsupported(db, model_id: str | None) -> None:
-    """把「不支持 /images/edits」记到模型的 options 上，后续任务直接跳过注定失败的请求。
+def edits_probe_snapshot(db, provider: dict | None) -> dict | None:
+    """记录请求开始时的模型和连接；只自动探测未知状态。"""
+    model_id = (provider or {}).get("modelId")
+    entry = db.get(models.ModelCatalogEntry, model_id) if model_id else None
+    if not entry or isinstance((entry.options or {}).get("supportsEdits"), bool):
+        return None
+    connection = db.get(models.ModelConnection, entry.connection_id)
+    if not connection:
+        return None
+    return {"id": entry.id, "connection_id": entry.connection_id, "model_code": entry.model_code,
+            "options": entry.options, "base_url": connection.base_url,
+            "credential": connection.credential_ciphertext}
 
-    环境变量供应商（model_id 为空）无处可记，调用方按每次现探处理。
-    """
-    if not model_id:
+
+def mark_edits_unsupported(db, snapshot: dict | None) -> None:
+    """仅当请求期间模型配置及连接未变化时，原子记录未知能力的探测结果。"""
+    if not snapshot:
         return
-    entry = db.get(models.ModelCatalogEntry, model_id)
-    if entry is None:
-        return
-    entry.options = {**(entry.options or {}), "supportsEdits": False}
+    old_options = snapshot["options"]
+    if old_options is None:
+        options_match = models.ModelCatalogEntry.options.is_(None)
+    elif db.get_bind().dialect.name == "postgresql":
+        # JSON/JSONB 的文本格式与键顺序不稳定；比较 JSONB 的结构而非序列化字符串。
+        options_match = cast(models.ModelCatalogEntry.options, JSONB) == cast(old_options, JSONB)
+    else:
+        options_match = cast(models.ModelCatalogEntry.options, String) == json.dumps(old_options)
+    connection_match = exists().where(
+        models.ModelConnection.id == snapshot["connection_id"],
+        models.ModelConnection.base_url == snapshot["base_url"],
+        models.ModelConnection.credential_ciphertext == snapshot["credential"],
+    )
+    db.execute(update(models.ModelCatalogEntry).where(
+        models.ModelCatalogEntry.id == snapshot["id"],
+        models.ModelCatalogEntry.connection_id == snapshot["connection_id"],
+        models.ModelCatalogEntry.model_code == snapshot["model_code"],
+        options_match, connection_match,
+    ).values(options={**(old_options or {}), "supportsEdits": False})
+        .execution_options(synchronize_session=False))
     db.commit()
 
 
@@ -533,18 +560,21 @@ def _generate_images_single(
         if response.status_code in (401, 403):
             if collected:
                 break
-            raise ImageProviderUnavailable("unauthorized", "图像供应商拒绝了凭据")
+            if response.status_code == 401:
+                raise ImageProviderUnavailable("unauthorized", "图像供应商凭据无效或已失效（HTTP 401）")
+            raise ImageProviderUnavailable("forbidden", "图像供应商拒绝访问，请检查模型或接口权限（HTTP 403）")
         if response.status_code >= 400:
             # 带参考图却收到「端点不存在/方法不支持」一类状态码：供应商不支持
             # /images/edits。用独立 errorCode 表达，调用方不必去猜 message 文案。
             if reference_images and response.status_code in EDIT_UNSUPPORTED_STATUS:
-                raise ImageProviderUnavailable(
+                error = ImageProviderUnavailable(
                     "edits_unsupported",
                     f"供应商不支持参考图编辑（HTTP {response.status_code}）",
                 )
-            hint = "（供应商可能不支持参考图编辑 /images/edits）" if reference_images else ""
+                error.model_id = provider.get("modelId")
+                raise error
             last_error = ImageProviderUnavailable(
-                "provider_error", f"图像供应商返回 HTTP {response.status_code}{hint}"
+                "provider_error", f"图像供应商返回 HTTP {response.status_code}"
             )
             if collected:
                 break

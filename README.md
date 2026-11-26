@@ -158,7 +158,7 @@ cd ../web && npm run build                               # 前端生产构建
 
 ## 启用 AI 生图
 
-默认**未启用**：不配供应商时 `POST /ai/image-generations` 的任务明确进入 `failed` 并给出 `image_provider_unavailable`，不会生成假图。启用后「素材图库」页与 `POST /ai/image-generations` 都会真实调用供应商。
+默认**未启用**：不配供应商时 `POST /ai/image-studio/generations` 明确返回 `image_provider_unavailable`，不会生成假图。启用后「图片生成」工作台与 `POST /ai/image-studio/generations` 都会真实调用供应商。旧入口 `POST /ai/image-generations` 已退役，固定返回 410 `endpoint_retired`。
 
 ### 两种启用方式
 
@@ -212,16 +212,17 @@ curl -H "Authorization: Bearer <TOKEN>" \
   http://127.0.0.1:8000/api/v1/ai/image-provider/status
 
 # 2) 提交一次生成（返回 202 + jobId）
+#    要求模型已登记该比例对应的精确尺寸（模型管理 → 生图模型 → 支持尺寸）
 curl -X POST -H "Authorization: Bearer <TOKEN>" -H "Content-Type: application/json" \
-  -d '{"prompt":"一张简洁的科技感封面","aspectRatio":"3:4","count":1}' \
-  http://127.0.0.1:8000/api/v1/ai/image-generations
+  -d '{"scene":{"subject":"一张简洁的科技感封面"},"aspectRatio":"3:4","count":1}' \
+  http://127.0.0.1:8000/api/v1/ai/image-studio/generations
 
 # 3) 查任务终态：succeeded 时 result 带 assetIds
 curl -H "Authorization: Bearer <TOKEN>" \
   http://127.0.0.1:8000/api/v1/jobs/<JOB_ID>
 ```
 
-界面验证：打开「素材图库」页，顶部显示「已配置图像生成供应商」→ 填写提示词生成 → 任务列表变为 `succeeded` → 素材网格出现新图片。
+界面验证：打开「图片生成」页（`/images`，工作台）→ 填写画面内容 → 预览提示词 → 提交生成 → 任务变为 `succeeded` 后结果图与「最近生成」画廊出现新图。
 
 | 常见错误码 | 含义 / 处理 |
 |---|---|
@@ -249,7 +250,7 @@ curl -H "Authorization: Bearer <TOKEN>" \
 
 | 队列 | 入口 | 说明 |
 |---|---|---|
-| `ai-image` | `POST /ai/image-generations` | 无供应商时任务明确 `failed` + `image_provider_unavailable` |
+| `ai-image` | `POST /ai/image-studio/generations` | 无供应商时明确 `image_provider_unavailable`；旧 `/ai/image-generations` 已退役为 410 |
 | `image-processing` | `POST /image-jobs/async` | Pillow 派生图，原图不覆盖 |
 | `platform-sync` | `POST /platform-accounts/{id}/sync` | 不再永远停在 `queued`；无凭据/能力未核验会进入终态并附原因 |
 | `platform-publish` | 自动发布任务（需官方 OAuth + 已核验能力） | 适配器未实现时明确失败，绝不伪造 remote id |

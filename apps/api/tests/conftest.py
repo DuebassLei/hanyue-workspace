@@ -45,8 +45,12 @@ def client():
     # 避免再悄悄把测试数据写进开发库。
     from app.core import db as db_module
 
-    db_url = str(db_module.engine.url)
-    assert db_url.endswith("test.db"), f"测试库配置未生效，实际指向：{db_url}"
+    db_path = Path(db_module.engine.url.database or "").resolve()
+    configured_url = get_settings().database_url
+    assert db_path == TEST_DB_PATH.resolve(), f"测试库配置未生效，实际指向：{db_path}"
+    assert configured_url == os.environ["DATABASE_URL"] == f"sqlite:///{TEST_DB_PATH.as_posix()}", (
+        "测试数据库配置漂移，可能重复导入了 conftest"
+    )
 
     importlib.reload(main_module)
     with TestClient(main_module.app) as test_client:

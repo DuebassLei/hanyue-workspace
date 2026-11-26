@@ -22,7 +22,6 @@ const allow = new Set([
   'features/video/VideoWorkspace.vue',
   'views/StoryboardsView.vue',
   'views/StudioView.vue',
-  'views/ImageGenView.vue',
   'composables/useWechatPublish.js',
 ])
 

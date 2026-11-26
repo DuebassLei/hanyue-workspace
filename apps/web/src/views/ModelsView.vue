@@ -102,7 +102,23 @@ const connForm = reactive({
   modelType: 'text',
   capabilities: 'text.generate,text.stream',
   imageSizes: '',
+  // 参考图编辑三态：unknown=未知（走自动探测）/ true=支持 / false=不支持；仅生图模型有意义
+  supportsEdits: 'unknown',
 })
+// 打开编辑弹窗时模型已存的编辑能力三态：模型代号没换、用户也没动它，
+// 就不该把探测结论重写掉；代号换成了另一个模型，旧结论不再适用，要回落未知。
+const editsAtLoad = ref('unknown')
+
+// 表单三态 <-> API 三态（null）换算：null 表示「未知」，由生成链路失败后自动探测
+function editsFormValue(model) {
+  return model?.supportsEdits === true ? 'true' : model?.supportsEdits === false ? 'false' : 'unknown'
+}
+
+const SUPPORTS_EDITS_OPTIONS = [
+  { value: 'unknown', label: '未知（首次带参考图失败后自动降级）' },
+  { value: 'true', label: '支持参考图编辑' },
+  { value: 'false', label: '不支持（固定走文生图，不再尝试）' },
+]
 
 // 类型决定能力登记：文本模型用于 AI 成文，生图模型用于素材页 AI 生图
 const MODEL_TYPES = [
@@ -695,6 +711,7 @@ function resetForm(type = 'text') {
   connForm.apiKey = ''
   connForm.modelCode = ''
   connForm.imageSizes = ''
+  connForm.supportsEdits = 'unknown'
   resetProbe()
   selectModelType(type)
 }
@@ -717,6 +734,8 @@ function openEdit(conn) {
   const caps = conn.models?.[0]?.capabilities || ['text.generate', 'text.stream']
   connForm.capabilities = caps.join(',')
   connForm.modelType = caps.includes('image.generate') ? 'image' : 'text'
+  connForm.supportsEdits = editsFormValue(conn.models?.[0])
+  editsAtLoad.value = connForm.supportsEdits
   showConnection.value = true
 }
 
@@ -769,10 +788,19 @@ async function saveConnection() {
       // 只在用户真的输入了新密钥或勾选清空时才传，避免误清已有凭据
       if (clearKey.value) payload.apiKey = ''
       else if (connForm.apiKey.trim()) payload.apiKey = connForm.apiKey
+      // 编辑能力是「对着这家供应商、这个模型」探出来的；Base URL 或密钥真的变了，
+      // 旧结论对新端点不再作数，自动重置回未知（URL 没变就不发这个字段，不重复打扰）。
+      const endpointChanged = (editing.baseUrl || '') !== connForm.baseUrl || 'apiKey' in payload
       const updated = await api.patch(`/models/connections/${editingId.value}${crossUserQuery(editing)}`, payload)
       const idx = connections.value.findIndex((c) => c.id === updated.id)
       if (idx >= 0) connections.value[idx] = updated
-      await syncModelCode(updated, connForm.modelCode, false, connForm.capabilities, imageSizes)
+      await syncModelCode(
+        updated, connForm.modelCode, false, connForm.capabilities, imageSizes,
+        connForm.supportsEdits, endpointChanged,
+      )
+      if (endpointChanged && connForm.supportsEdits === editsAtLoad.value) {
+        toast('连接地址或密钥可能已变更，参考图编辑状态已按实际变更重置。', 'warning')
+      }
       showConnection.value = false
       notifyModelStatus()
       // 后台补一次真实探测，状态从 untested 变成结论；不阻塞保存
@@ -786,7 +814,7 @@ async function saveConnection() {
       baseUrl: connForm.baseUrl,
       apiKey: connForm.apiKey,
     })
-    await syncModelCode(conn, connForm.modelCode, true, connForm.capabilities, imageSizes)
+    await syncModelCode(conn, connForm.modelCode, true, connForm.capabilities, imageSizes, connForm.supportsEdits)
     connections.value.push(conn)
     showConnection.value = false
     notifyModelStatus()
@@ -798,7 +826,7 @@ async function saveConnection() {
 }
 
 /** 新增或修改该连接下的第一个模型代号，保持与「模型代号」输入一致 */
-async function syncModelCode(conn, code, isNew = false, capabilities = '', imageSizes = {}) {
+async function syncModelCode(conn, code, isNew = false, capabilities = '', imageSizes = {}, supportsEdits = 'unknown', endpointChanged = false) {
   const trimmed = (code || '').trim()
   const caps = capabilities
     .split(',')
@@ -819,12 +847,25 @@ async function syncModelCode(conn, code, isNew = false, capabilities = '', image
   const nameStale =
     existing && existing.modelCode !== trimmed && existing.displayName === existing.modelCode
   const sizesChanged = capList.includes('image.generate') && JSON.stringify(existing?.supportedImageSizes || {}) !== JSON.stringify(imageSizes)
-  if (existing && (existing.modelCode !== trimmed || capsChanged || sizesChanged)) {
+  // 编辑能力是「模型」的属性，不是连接的：代号换成另一个模型，旧结论作废回落未知；
+  // 代号没换就只在用户真的改了三态选择时提交，避免把自动探测结果无意覆盖。
+  const codeChanged = existing && existing.modelCode !== trimmed
+  const resetEdits = codeChanged || endpointChanged
+  const userChangedEdits = supportsEdits !== editsAtLoad.value
+  const editsDesired = resetEdits && !userChangedEdits ? 'unknown' : supportsEdits
+  // 端点重置由连接 PATCH 原子完成；模型代号重置由 catalog PATCH 完成。
+  // 仅提交用户明确改变的选择，避免覆盖并发探测及相同密钥的结果。
+  const editsChanged = existing && userChangedEdits
+  if (existing && (existing.modelCode !== trimmed || capsChanged || sizesChanged || editsChanged)) {
     const model = await api.patch(`/models/catalog/${existing.id}${crossUserQuery(conn)}`, {
       modelCode: trimmed,
       capabilities: capList,
       ...(capList.includes('image.generate') ? { supportedImageSizes: imageSizes } : {}),
       ...(nameStale ? { displayName: trimmed } : {}),
+      // 生图模型才带三态；未知映射为 null，显式传 null 即重置回自动探测
+      ...(capList.includes('image.generate') && editsChanged
+        ? { supportsEdits: editsDesired === 'true' ? true : editsDesired === 'false' ? false : null }
+        : {}),
     })
     conn.models = [model]
   } else if (!existing) {
@@ -833,6 +874,10 @@ async function syncModelCode(conn, code, isNew = false, capabilities = '', image
       modelCode: trimmed,
       capabilities: capList,
       ...(capList.includes('image.generate') ? { supportedImageSizes: imageSizes } : {}),
+      // 新登记也只对生图模型带三态；未知不传，让服务端按缺省（未知）落库
+      ...(capList.includes('image.generate') && supportsEdits !== 'unknown'
+        ? { supportsEdits: supportsEdits === 'true' ? true : false }
+        : {}),
     })
     conn.models = [model]
   }
@@ -1111,6 +1156,13 @@ onMounted(() => {
         <n-form-item v-if="connForm.modelType === 'image'" label="成稿台精确尺寸（可选）">
           <n-input v-model:value="connForm.imageSizes" type="textarea" :rows="3" placeholder='例如 {"1:1":"1024x1024"}' />
           <template #feedback>请仅按供应商文档填写确认支持的比例与像素尺寸，JSON 格式，例如 {"1:1":"1024x1024"}；留空表示未确认。保存不代表已验证供应商能力。环境变量供应商不能在此配置，请选择已登记的默认生图模型。</template>
+        </n-form-item>
+        <n-form-item v-if="connForm.modelType === 'image'" label="参考图编辑能力">
+          <n-select v-model:value="connForm.supportsEdits" :options="SUPPORTS_EDITS_OPTIONS" />
+          <template #feedback>
+            供应商的 /images/edits 接口是否可用：默认未知，首次带参考图生成失败后会自动降级为文生图并记录。
+            若已确认供应商不支持（如部分中转站 404），选「不支持」可跳过注定失败的请求；换 Base URL / 密钥或模型代号后自动重置。
+          </template>
         </n-form-item>
       </n-form>
 

@@ -100,15 +100,19 @@ def test_provider_sizes_and_explicit_environment_selection(client, monkeypatch):
 
 def test_image_generation_queues_exact_aspect_and_selected_model(client, monkeypatch):
     from app.core import queue
+    from app.services import image_provider
 
     headers = _headers(client, "image-exact-request")
+    monkeypatch.setattr(image_provider, "resolve_image_provider", lambda *args: {
+        "modelId": "chosen-model", "supportedImageSizes": {"5:4": "1250x1000"},
+    })
     captured = {}
     def enqueue(db, **kwargs):
         captured.update(kwargs["payload"])
         return "test-job"
     monkeypatch.setattr(queue, "enqueue", enqueue)
-    response = client.post(f"{PREFIX}/ai/image-generations", headers=headers, json={
-        "prompt": "test", "modelId": "chosen-model", "aspectRatio": "5:4", "exactAspect": True,
+    response = client.post(f"{PREFIX}/ai/image-studio/generations", headers=headers, json={
+        "scene": {"subject": "test"}, "modelId": "chosen-model", "aspectRatio": "5:4",
     })
     assert response.status_code == 202, response.text
     assert captured["modelId"] == "chosen-model"

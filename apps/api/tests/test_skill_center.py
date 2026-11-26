@@ -35,7 +35,7 @@ def test_crud_and_owner_isolation(client):
     assert dup.json()["code"] == "skill_name_exists"
 
     assert client.get(f"{BASE}/skills/{skill['id']}", headers=other).status_code == 404
-    assert client.get(f"{BASE}/skills", headers=other).json() == []
+    assert all(item["id"] != skill["id"] for item in client.get(f"{BASE}/skills", headers=other).json())
 
     updated = client.put(f"{BASE}/skills/{skill['id']}", headers=owner, json={
         "summary": "改过的定位", "config": {"tone": "更松弛"}})
@@ -187,3 +187,36 @@ def test_pet_uses_author_skill_rules(client, monkeypatch):
         "studioArticleId": other_article["id"], "message": "帮助",
         "activeSkillIds": [skill["id"]]})
     assert foreign.status_code == 404
+
+
+def test_markdown_import_preserves_full_body_and_roundtrip(client):
+    headers = login(client, "skill-md-import")
+    body = "# Instructions\n\nUse this.\n\n```sh\nrm -rf example\n```\n"
+    markdown = "---\nname: 'Example: skill'\ndescription: >-\n  A useful skill\n  with multiline metadata\nmetadata:\n  nested: true\n---\n" + body
+    response = client.post(f"{BASE}/import", headers=headers, json={"markdown": markdown, "skillType": "writing"})
+    assert response.status_code == 201, response.text
+    skill = response.json()[0]
+    assert skill["config"]["instructions"] == body
+    assert client.get(f"{BASE}/skills/{skill['id']}", headers=headers).json()["config"]["instructions"] == body
+    exported = client.get(f"{BASE}/skills/{skill['id']}/export", headers=headers).json()
+    assert client.post(f"{BASE}/import", headers=headers, json=exported).json()[0]["config"]["instructions"] == body
+
+
+def test_markdown_import_rejects_bad_frontmatter(client):
+    headers = login(client, "skill-md-invalid")
+    for markdown in ["no header", "---\nname: [broken\n---\nbody", "---\nname: test\n---\n"]:
+        assert client.post(f"{BASE}/import", headers=headers, json={"markdown": markdown, "skillType": "general"}).status_code == 422
+
+
+def test_markdown_deep_yaml_returns_422(client):
+    headers = login(client, "skill-md-deep")
+    markdown = "---\nname: test\nmetadata: " + "[" * 1500 + "x" + "]" * 1500 + "\n---\nbody"
+    assert client.post(f"{BASE}/import", headers=headers, json={"markdown": markdown}).status_code == 422
+
+
+def test_new_skill_types(client):
+    headers = login(client, "skill-new-types")
+    for kind in ("general", "planning", "editing", "research"):
+        response = client.post(f"{BASE}/skills", headers=headers, json={"name": kind, "skillType": kind, "config": {"instructions": "Do work"}})
+        assert response.status_code == 201, response.text
+        assert response.json()["config"]["instructions"] == "Do work"

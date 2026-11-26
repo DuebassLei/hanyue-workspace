@@ -27,6 +27,23 @@ def _wait_job(client, headers, job_id, timeout=8.0):
     return last
 
 
+def _enqueue_image_job(owner_subject: str, payload: dict) -> str:
+    """直接经共同提交边界入队一个生图任务。
+
+    旧 `/ai/image-generations` 已退役（410），但执行器语义仍要回归；这里跳过
+    HTTP，投递与工作台入队后完全相同的 job payload，专门验证执行期行为。
+    """
+    from app import models
+    from app.core import queue
+    from app.core.db import SessionLocal
+
+    with SessionLocal() as db:
+        owner = db.query(models.User).filter_by(auth_subject=owner_subject).one()
+        return queue.enqueue(
+            db, owner_user_id=owner.id, queue="ai-image", kind="image-generation", payload=payload
+        )
+
+
 def _png_bytes() -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", (8, 8), (200, 120, 60)).save(buf, format="PNG")
@@ -184,17 +201,49 @@ def test_removed_platform_account_creation_rejected(client):
 
 # ---------------- 任务队列与终态 ----------------
 
-def test_ai_image_task_fails_explicitly_without_provider(client):
+def test_ai_image_task_fails_explicitly_without_provider(client, monkeypatch):
+    from app.services import image_provider
+
+    # 本测试验证无供应商时的行为，不依赖其他测试或运行环境中的模型配置。
+    monkeypatch.setattr(image_provider, "resolve_image_provider", lambda *args, **kwargs: None)
+    def unexpected_network(*args, **kwargs):
+        raise AssertionError("无供应商时不得发起网络请求")
+    monkeypatch.setattr(image_provider.ssrf, "safe_request", unexpected_network)
     headers = _login(client, "image-user")
+    job_id = _enqueue_image_job("image-user", {"prompt": "一张封面", "count": 1})
+    job = _wait_job(client, headers, job_id)
+    assert job["status"] == "failed", job
+    assert job["errorCode"] == "image_provider_unavailable"
+
+
+def test_legacy_image_generation_endpoint_is_retired(client):
+    """旧 `/ai/image-generations` 已下线：明确 410，且不再入队、不再碰供应商。"""
+    from app import models
+    from app.core import queue
+    from app.core.db import SessionLocal
+
+    headers = _login(client, "legacy-retired")
+    calls = []
+    original = queue.enqueue
+
+    def spy(db, **kwargs):
+        calls.append(kwargs)
+        return original(db, **kwargs)
+
+    from app.services import image_job_submission
+
+    before = None
+    with SessionLocal() as db:
+        before = db.query(models.BackgroundJob).count()
     res = client.post(
         "/api/v1/ai/image-generations",
         json={"prompt": "一张封面", "count": 1},
         headers=headers,
     )
-    assert res.status_code == 202, res.text
-    job = _wait_job(client, headers, res.json()["jobId"])
-    assert job["status"] == "failed", job
-    assert job["errorCode"] == "image_provider_unavailable"
+    assert res.status_code == 410, res.text
+    assert res.json()["code"] == "endpoint_retired"
+    with SessionLocal() as db:
+        assert db.query(models.BackgroundJob).count() == before, "退役接口不得再建任务"
 
 
 def _image_catalog(db, owner_id, model_code="agnes-image-2.1-flash"):
@@ -215,6 +264,8 @@ def _image_catalog(db, owner_id, model_code="agnes-image-2.1-flash"):
         model_code=model_code,
         display_name=model_code,
         capabilities=["image.generate"],
+        # 工作台生成要求模型登记精确尺寸；旧入口不校验，退役后统一按新契约。
+        options={"supportedImageSizes": {"3:4": "768x1024"}},
     )
     db.add(entry)
     db.commit()
@@ -258,8 +309,8 @@ def test_image_generation_degrades_to_text_when_edits_unsupported(client, monkey
     )
 
     res = client.post(
-        "/api/v1/ai/image-generations",
-        json={"prompt": "一张封面", "count": 1, "modelId": model_id},
+        "/api/v1/ai/image-studio/generations",
+        json={"scene": {"subject": "一张封面"}, "count": 1, "modelId": model_id},
         headers=headers,
     )
     assert res.status_code == 202, res.text
@@ -267,6 +318,9 @@ def test_image_generation_degrades_to_text_when_edits_unsupported(client, monkey
     assert job["status"] == "succeeded", job
     assert job["result"]["degradedToText"] is True
     assert "不支持参考图" in job["result"]["notice"]
+    # 降级路径同样如实记账：参考图一张没发出去，且标记为因模型不支持而丢弃。
+    assert job["result"]["references"]["sentUserCount"] == 0
+    assert job["result"]["references"]["droppedForUnsupportedModel"] is True
     # 先带参考图失败一次，再无参考图重试一次
     assert calls == [[(b"ref", "image/png", "ref.png")], None]
 
@@ -281,7 +335,12 @@ def test_image_generation_degrades_to_text_when_edits_unsupported(client, monkey
 
 
 def test_known_unsupported_provider_skips_edits_request(client, monkeypatch):
-    """已经确认不支持 edits 的供应商，后续任务不再发出注定失败的参考图请求。"""
+    """已经确认不支持 edits 的供应商，后续任务不再发出注定失败的参考图请求。
+
+    工作台契约下，手绘风格在预览时就把「已知不支持」冻结成纯文字计划
+    （`attach=False` / `textOnlyFallback=True`），执行器据此跳过内置参考图，
+    但仍如实记录降级，不声称用过它。
+    """
     from app.core.db import SessionLocal
     from app.services import image_provider
 
@@ -291,8 +350,9 @@ def test_known_unsupported_provider_skips_edits_request(client, monkeypatch):
         from app import models
 
         owner_id = db.query(models.User).filter_by(auth_subject="edits-known-user").one().id
-        entry = _image_catalog(db, owner_id)
-        entry.options = {"supportsEdits": False}
+        # 未校准模型：默认策略下 FA-001 需要参考图。
+        entry = _image_catalog(db, owner_id, model_code="uncalibrated-model-x")
+        entry.options = {"supportedImageSizes": {"3:4": "768x1024"}, "supportsEdits": False}
         db.commit()
         model_id = entry.id
     finally:
@@ -309,20 +369,160 @@ def test_known_unsupported_provider_skips_edits_request(client, monkeypatch):
         "app.services.job_runner._store_asset",
         lambda *args, **kwargs: type("Asset", (), {"id": "asset-2"})(),
     )
-    monkeypatch.setattr(
-        "app.services.job_runner._load_reference_images",
-        lambda db, job, payload: [(b"ref", "image/png", "ref.png")],
-    )
+
+    scene = {"subject": "一张封面", "handdrawStyleNumber": "FA-001", "handdrawModelId": model_id}
+    preview = client.post("/api/v1/ai/image-studio/preview", headers=headers, json=scene)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["builtinReferencePlan"]["attach"] is False
 
     res = client.post(
-        "/api/v1/ai/image-generations",
-        json={"prompt": "一张封面", "count": 1, "modelId": model_id},
+        "/api/v1/ai/image-studio/generations",
+        json={"scene": scene, "count": 1, "modelId": model_id},
         headers=headers,
     )
+    assert res.status_code == 202, res.text
     job = _wait_job(client, headers, res.json()["jobId"])
     assert job["status"] == "succeeded", job
     assert calls == [None], "已知不支持时不得再发带参考图的请求"
-    assert job["result"]["degradedToText"] is True
+    # 预览阶段已冻结「纯文字」计划，执行期没有「承诺后又丢弃」，所以不算降级；
+    # 关键是结果如实记录：一张参考图都没发，也不能声称用过内置风格图。
+    assert "随请求附图" not in job["result"]["prompt"]
+    assert job["result"]["references"]["builtinStyleNumber"] is None
+    assert job["result"]["references"]["sentUserCount"] == 0
+    assert job["result"]["references"]["droppedForUnsupportedModel"] is False
+
+
+@pytest.mark.parametrize("status,code", [(401, "unauthorized"), (403, "forbidden"), (400, "provider_error"), (415, "provider_error"), (404, "edits_unsupported")])
+def test_image_edit_error_classification(client, monkeypatch, status, code):
+    from app.services import image_provider
+    from app.core.db import SessionLocal
+
+    headers = _login(client, f"edit-error-{status}")
+    from app import models
+    with SessionLocal() as db:
+        owner = db.query(models.User).filter_by(auth_subject=f"edit-error-{status}").one().id
+        entry = _image_catalog(db, owner)
+        model_id = entry.id
+        monkeypatch.setattr(image_provider.ssrf, "safe_request", lambda *a, **kw: httpx.Response(status))
+        with pytest.raises(image_provider.ImageProviderUnavailable) as exc:
+            image_provider.generate_images(db, owner, model_id=model_id, prompt="x", reference_images=[(b"x", "image/png", "x.png")])
+        assert exc.value.code == code
+        assert status != 403 or "权限" in exc.value.message
+        db.refresh(entry)
+        assert (entry.options or {}).get("supportsEdits") is None
+
+
+def test_reject_user_reference_for_known_unsupported_default(client):
+    from app import models
+    from app.core.db import SessionLocal
+    from app.core.deps import default_workspace
+
+    headers = _login(client, "edits-reject-default")
+    with SessionLocal() as db:
+        user = db.query(models.User).filter_by(auth_subject="edits-reject-default").one()
+        entry = _image_catalog(db, user.id)
+        entry.options = {"supportedImageSizes": {"3:4": "768x1024"}, "supportsEdits": False}
+        pref = db.query(models.UserPreference).filter_by(owner_user_id=user.id).first()
+        if pref is None:
+            pref = models.UserPreference(owner_user_id=user.id)
+            db.add(pref)
+        pref.default_image_model_id = entry.id
+        asset = models.Asset(owner_user_id=user.id, workspace_id=default_workspace(db, user).id, storage_key="ref.png")
+        db.add(asset)
+        db.commit()
+        asset_id = asset.id
+    res = client.post("/api/v1/ai/image-studio/generations", headers=headers,
+                      json={"scene": {"subject": "x", "references": [{"role": "other", "assetId": asset_id}]}})
+    assert res.status_code == 400
+    assert res.json()["code"] == "edits_unsupported"
+
+
+def test_shared_platform_edits_capability(client):
+    from app import models
+    from app.core.db import SessionLocal
+    from app.services import image_provider
+    _login(client, "platform-edits-owner")
+    _login(client, "platform-edits-consumer")
+    with SessionLocal() as db:
+        owner = db.query(models.User).filter_by(auth_subject="platform-edits-owner").one()
+        consumer = db.query(models.User).filter_by(auth_subject="platform-edits-consumer").one()
+        entry = _image_catalog(db, owner.id)
+        entry.options = {"supportedImageSizes": {"3:4": "768x1024"}, "supportsEdits": False}
+        settings = db.get(models.PlatformModelSettings, "platform") or models.PlatformModelSettings(id="platform")
+        previous = settings.default_image_model_id
+        settings.default_image_model_id = entry.id
+        db.add(settings)
+        db.commit()
+        try:
+            assert image_provider.provider_supports_edits(db, consumer.id, entry.id) is False
+            assert image_provider.provider_supports_edits(db, consumer.id, None) is False
+        finally:
+            settings.default_image_model_id = previous
+            db.commit()
+
+
+def test_unknown_403_does_not_degrade_or_mark(client, monkeypatch):
+    from app import models
+    from app.core.db import SessionLocal
+    from app.services import image_provider
+
+    headers = _login(client, "edits-403-job")
+    with SessionLocal() as db:
+        owner = db.query(models.User).filter_by(auth_subject="edits-403-job").one()
+        model_id = _image_catalog(db, owner.id).id
+    reference = client.post(
+        "/api/v1/assets",
+        files={"file": ("ref.png", _png_bytes(), "image/png")},
+        headers=headers,
+    )
+    assert reference.status_code == 201, reference.text
+    calls = []
+    def reject(*args, **kwargs):
+        calls.append(kwargs)
+        return httpx.Response(403)
+    monkeypatch.setattr(image_provider.ssrf, "safe_request", reject)
+    res = client.post(
+        "/api/v1/ai/image-studio/generations",
+        headers=headers,
+        json={"scene": {"subject": "x", "references": [{"role": "other", "assetId": reference.json()["id"]}]},
+              "modelId": model_id},
+    )
+    assert res.status_code == 202, res.text
+    job = _wait_job(client, headers, res.json()["jobId"])
+    assert job["status"] == "failed" and job["errorCode"] == "forbidden"
+    assert len(calls) == 1
+    with SessionLocal() as db:
+        assert (db.get(models.ModelCatalogEntry, model_id).options or {}).get("supportsEdits") is None
+
+
+@pytest.mark.parametrize("change", ["supports", "options", "url", "credential", "model", "none"])
+def test_probe_does_not_overwrite_concurrent_changes(client, change):
+    from app import models
+    from app.core.db import SessionLocal
+    from app.services import image_provider
+
+    _login(client, f"probe-race-{change}")
+    with SessionLocal() as db:
+        owner = db.query(models.User).filter_by(auth_subject=f"probe-race-{change}").one()
+        entry = _image_catalog(db, owner.id)
+        entry.options = {"other": "keep"}
+        db.commit()
+        provider = image_provider.resolve_image_provider(db, owner.id, entry.id)
+        snapshot = image_provider.edits_probe_snapshot(db, provider)
+        with SessionLocal() as other:
+            fresh = other.get(models.ModelCatalogEntry, entry.id)
+            conn = other.get(models.ModelConnection, fresh.connection_id)
+            if change == "supports": fresh.options = {"other": "keep", "supportsEdits": True}
+            if change == "options": fresh.options = {"other": "changed"}
+            if change == "url": conn.base_url = "https://changed.example.test"
+            if change == "credential": conn.credential_ciphertext = "changed"
+            if change == "model": fresh.model_code = "changed"
+            other.commit()
+        image_provider.mark_edits_unsupported(db, snapshot)
+        db.expire_all()
+        actual = db.get(models.ModelCatalogEntry, entry.id).options
+        assert actual.get("supportsEdits") is (False if change == "none" else True if change == "supports" else None)
+        assert actual["other"] == ("changed" if change == "options" else "keep")
 
 
 def test_jobs_list_supports_cursor(client):
@@ -414,3 +614,47 @@ def test_image_job_async_returns_job_id(client):
     job = _wait_job(client, headers, res.json()["jobId"])
     assert job["status"] == "succeeded", job
     assert len(job["result"]["assetIds"]) == 1
+
+
+def test_image_job_result_records_resolved_model_prompt_and_references(client, monkeypatch):
+    """P5：任务结果记录实际模型、最终提示词与参考图使用情况，供追溯。"""
+    from app import models
+    from app.core.db import SessionLocal
+    from app.services import image_provider
+
+    headers = _login(client, "image-trace-user")
+    db = SessionLocal()
+    try:
+        owner_id = db.query(models.User).filter_by(auth_subject="image-trace-user").one().id
+        entry = _image_catalog(db, owner_id)
+        model_id, model_code = entry.id, entry.model_code
+    finally:
+        db.close()
+    reference = client.post(
+        "/api/v1/assets",
+        files={"file": ("ref.png", _png_bytes(), "image/png")},
+        headers=headers,
+    )
+    assert reference.status_code == 201, reference.text
+    reference_id = reference.json()["id"]
+
+    monkeypatch.setattr(
+        image_provider, "generate_images",
+        lambda db, owner, **kwargs: [(_png_bytes(), "image/png")],
+    )
+    res = client.post(
+        "/api/v1/ai/image-studio/generations",
+        json={"scene": {"subject": "一只猫", "references": [{"role": "other", "assetId": reference_id}]},
+              "count": 1, "modelId": model_id},
+        headers=headers,
+    )
+    assert res.status_code == 202, res.text
+    job = _wait_job(client, headers, res.json()["jobId"])
+    assert job["status"] == "succeeded", job
+    result = job["result"]
+    assert result["prompt"].startswith("画面内容：一只猫")
+    assert result["model"] == {"requested": model_id, "resolved": model_id, "code": model_code}
+    assert result["references"]["requestedAssetIds"] == [reference_id]
+    assert result["references"]["sentUserCount"] == 1
+    assert result["references"]["builtinStyleNumber"] is None
+    assert result["references"]["droppedForUnsupportedModel"] is False

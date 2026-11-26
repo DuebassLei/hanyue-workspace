@@ -68,6 +68,27 @@ def test_storyboard_nested_resources_are_owner_scoped(client):
     assert client.delete(f"/api/v1/storyboards/shots/{shot['id']}", headers=other).status_code == 404
 
 
+def test_storyboard_explicit_ratio_validated_before_queue(client, monkeypatch):
+    from app.services import image_provider
+
+    headers = login(client, "storyboard-exact-ratio")
+    project = create_project(client, headers)
+    scene = client.post(f"/api/v1/storyboards/{project['id']}/scenes", json={"title": "场景"}, headers=headers).json()
+    shot = client.post(f"/api/v1/storyboards/scenes/{scene['id']}/shots", json={"frameDescription": "画面"}, headers=headers).json()
+    captured = _enqueue_spy(monkeypatch)
+    monkeypatch.setattr(image_provider, "resolve_image_provider", lambda db, user, model: {"supportedImageSizes": {"5:4": "1250x1000"}} if model == "chosen" else None)
+    url = f"/api/v1/storyboards/shots/{shot['id']}/generate-sketch"
+    rejected = client.post(url, json={"modelId": "chosen", "aspectRatio": "10:8"}, headers=headers)
+    assert rejected.status_code == 400
+    assert rejected.json()["code"] == "unsupported_aspect_ratio"
+    assert not captured
+    accepted = client.post(url, json={"modelId": "chosen", "aspectRatio": "5:4"}, headers=headers)
+    assert accepted.status_code == 202, accepted.text
+    assert captured["payload"]["aspectRatio"] == "5:4"
+    assert captured["payload"]["exactAspect"] is True
+    assert captured["payload"]["modelId"] == "chosen"
+
+
 def test_storyboard_generation_persists_job_and_workspace(client, monkeypatch):
     from app.core import queue
 
@@ -134,6 +155,49 @@ def _asset(client, headers):
     )
     assert response.status_code == 201, response.text
     return response.json()["id"]
+
+
+@pytest.mark.parametrize('known_unsupported', [True, False])
+def test_storyboard_reference_failure_does_not_generate_without_anchor(client, monkeypatch, known_unsupported):
+    from app.core import queue
+    from app.core.db import SessionLocal
+    from app import models
+    from app.services import image_provider, job_runner
+
+    monkeypatch.setattr(queue, 'dispatch', lambda *args, **kwargs: True)
+    monkeypatch.setattr(image_provider, 'resolve_image_provider', lambda *args: {'modelId': 'model-a'})
+    monkeypatch.setattr(image_provider, 'provider_supports_edits', lambda *args: False if known_unsupported else None)
+    monkeypatch.setattr(image_provider, 'edits_probe_snapshot', lambda *args: None)
+    monkeypatch.setattr(image_provider, 'mark_edits_unsupported', lambda *args: None)
+    calls = []
+    def fail_provider(*args, **kwargs):
+        calls.append(kwargs)
+        raise image_provider.ImageProviderUnavailable('edits_unsupported', '不支持参考图')
+    monkeypatch.setattr(image_provider, 'generate_images', fail_provider)
+    headers = login(client, 'storyboard-strict-reference')
+    asset_id = _asset(client, headers)
+    project = create_project(client, headers, assets={
+        'characters': [{'id': 'hero', 'name': '林夏', 'assetId': asset_id}],
+        'locations': [], 'styles': [],
+    })
+    scene = client.post(f"/api/v1/storyboards/{project['id']}/scenes", json={'title': '站台'}, headers=headers).json()
+    shot = client.post(f"/api/v1/storyboards/scenes/{scene['id']}/shots", json={
+        'frameDescription': '林夏站在雨里', 'assetRefs': ['hero'],
+    }, headers=headers).json()
+    response = client.post(f"/api/v1/storyboards/shots/{shot['id']}/generate-sketch", json={}, headers=headers)
+    assert response.status_code == 202, response.text
+    job_runner.run_job(response.json()['jobId'])
+    with SessionLocal() as db:
+        job = db.get(models.BackgroundJob, response.json()['jobId'])
+        assert job.status == 'failed'
+        assert job.error_code == 'edits_unsupported'
+        row = db.get(models.StoryboardShot, shot['id'])
+        assert row.sketch_status == 'failed'
+        assert row.sketch_error
+        assert row.sketch_asset_id is None
+    assert len(calls) == (0 if known_unsupported else 1)
+    if calls:
+        assert calls[0]['reference_images']
 
 
 def test_visual_assets_require_name_and_reference_and_feed_generation(client, monkeypatch):
@@ -761,4 +825,150 @@ def test_no_style_keeps_legacy_prompt(client, monkeypatch):
     assert payload["prompt"].startswith("水墨风，中景")
     assert payload["styleSnapshot"] is None
     assert payload["builtinReferenceStyleNumber"] is None
+
+
+# ---------- 入队统一走 image_job_submission ----------
+
+
+@pytest.mark.parametrize("stage", ["sketch", "final"])
+def test_storyboard_generation_payload_parity_through_common_boundary(client, monkeypatch, stage):
+    """分镜入队经提交边界后，队列/类型/payload 契约与原来逐项一致。"""
+    from app.core.db import SessionLocal
+    from app import models
+
+    headers = login(client, f"storyboard-submission-parity-{stage}")
+    hero_ref = _asset(client, headers)
+    sketch_ref = _asset(client, headers)
+    project = create_project(client, headers, assets={
+        "characters": [{"id": "hero", "name": "林夏", "assetId": hero_ref, "description": "短发"}],
+    })
+    scene = _scene_for(client, headers, project)
+    shot = client.post(
+        f"/api/v1/storyboards/scenes/{scene['id']}/shots",
+        json={"frameDescription": "林夏站在雨里", "assetRefs": ["hero"], "shotSize": "wide"},
+        headers=headers,
+    ).json()
+    if stage == "final":
+        with SessionLocal() as db:
+            row = db.get(models.StoryboardShot, shot["id"])
+            row.sketch_asset_id = sketch_ref
+            row.sketch_status = "succeeded"
+            db.commit()
+
+    captured = _enqueue_spy(monkeypatch)
+    response = client.post(
+        f"/api/v1/storyboards/shots/{shot['id']}/generate-{stage}",
+        json={"modelId": "img-model-1"}, headers=headers,
+    )
+    assert response.status_code == 202, response.text
+
+    # 队列与任务类型由提交边界补齐，调用方不再显式传。
+    assert set(captured) == {"owner_user_id", "queue", "kind", "payload"}
+    assert captured["queue"] == "ai-image"
+    assert captured["kind"] == "image-generation"
+
+    payload = captured["payload"]
+    assert set(payload) == {
+        "prompt", "purpose", "aspectRatio", "count", "modelId",
+        "referenceAssetIds", "strictReferences", "storyboardShotId",
+        "storyboardProjectId", "workspaceId", "generationStage", "generationVersion",
+        "characterSnapshot", "builtinReferenceStyleNumber", "styleSnapshot",
+    }
+    assert payload["purpose"] == f"storyboard-{stage}"
+    assert payload["storyboardShotId"] == shot["id"]
+    assert payload["storyboardProjectId"] == project["id"]
+    assert payload["workspaceId"] == project["workspaceId"]
+    assert payload["strictReferences"] is True
+    assert payload["generationStage"] == stage
+    assert payload["count"] == (1 if stage == "sketch" else 4)
+    assert payload["modelId"] == "img-model-1"
+    assert payload["referenceAssetIds"] == (
+        [hero_ref, sketch_ref] if stage == "final" else [hero_ref]
+    )
+    if stage == "final":
+        assert "approved sketch" in payload["prompt"]
+
+    # 归属与落库状态不变：owner 与入队参数一致，镜头进入 queued。
+    with SessionLocal() as db:
+        job = db.get(models.BackgroundJob, response.json()["jobId"])
+        assert job is not None
+        assert job.owner_user_id == captured["owner_user_id"]
+        assert job.queue == "ai-image" and job.kind == "image-generation"
+        assert job.status == "queued"
+        row = db.get(models.StoryboardShot, shot["id"])
+        assert getattr(row, f"{stage}_job_id") == job.id
+        assert getattr(row, f"{stage}_status") == "queued"
+        assert getattr(row, f"{stage}_error") is None
+
+
+def test_storyboard_generation_calls_submission_without_queue_overrides(client, monkeypatch):
+    """分镜只把 owner 与 payload 交给公共提交边界，不再自行拼队列参数。"""
+    from app.services import image_job_submission
+
+    headers = login(client, "storyboard-submission-call")
+    project = create_project(client, headers)
+    scene = _scene_for(client, headers, project)
+    shot = client.post(
+        f"/api/v1/storyboards/scenes/{scene['id']}/shots",
+        json={"frameDescription": "列车进站"}, headers=headers,
+    ).json()
+
+    calls = []
+
+    def fake_submit(db, **kwargs):
+        calls.append(kwargs)
+        return "job-from-helper"
+
+    monkeypatch.setattr(image_job_submission, "submit", fake_submit)
+    response = client.post(
+        f"/api/v1/storyboards/shots/{shot['id']}/generate-sketch", json={}, headers=headers,
+    )
+    assert response.status_code == 202, response.text
+    assert response.json() == {"jobId": "job-from-helper", "status": "queued"}
+    assert len(calls) == 1
+    assert set(calls[0]) == {"owner_user_id", "payload"}
+    assert isinstance(calls[0]["owner_user_id"], str) and calls[0]["owner_user_id"]
+    assert calls[0]["payload"]["storyboardShotId"] == shot["id"]
+
+    saved = client.get(f"/api/v1/storyboards/{project['id']}", headers=headers).json()["scenes"][0]["shots"][0]
+    assert saved["sketchJobId"] == "job-from-helper"
+    assert saved["sketchStatus"] == "queued"
+
+
+def test_storyboard_submission_failure_leaves_shot_untouched_and_creates_no_job(client, monkeypatch):
+    """提交边界抛错时：不落任务、镜头状态与版本号都不前进（请求整体回滚）。"""
+    from sqlalchemy import func, select
+
+    from app.core.db import SessionLocal
+    from app.services import image_job_submission
+    from app import models
+
+    headers = login(client, "storyboard-submission-failure")
+    project = create_project(client, headers)
+    scene = _scene_for(client, headers, project)
+    shot = client.post(
+        f"/api/v1/storyboards/scenes/{scene['id']}/shots",
+        json={"frameDescription": "雨夜站台"}, headers=headers,
+    ).json()
+
+    def boom(db, **kwargs):
+        raise RuntimeError("queue unavailable")
+
+    monkeypatch.setattr(image_job_submission, "submit", boom)
+
+    with SessionLocal() as db:
+        jobs_before = db.scalar(select(func.count()).select_from(models.BackgroundJob))
+
+    with pytest.raises(RuntimeError):
+        client.post(
+            f"/api/v1/storyboards/shots/{shot['id']}/generate-sketch", json={}, headers=headers,
+        )
+
+    with SessionLocal() as db:
+        row = db.get(models.StoryboardShot, shot["id"])
+        assert row.sketch_job_id is None
+        assert row.sketch_status == "pending"
+        assert row.sketch_error is None
+        assert row.generation_version == 0
+        assert db.scalar(select(func.count()).select_from(models.BackgroundJob)) == jobs_before
 

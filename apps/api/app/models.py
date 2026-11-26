@@ -752,6 +752,50 @@ class PromptTemplate(Base, TimestampMixin):
     source: Mapped[str] = mapped_column(String(16), default="manual", server_default="manual")
 
 
+class ImageStudioTextLayout(Base):
+    __tablename__ = "image_studio_text_layouts"
+
+    asset_id: Mapped[str] = mapped_column(ForeignKey("assets.id", ondelete="CASCADE"), primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    layers: Mapped[list | dict] = mapped_column(JSONBDoc, default=list)
+
+
+class ImageStudioProject(Base, TimestampMixin):
+    """用户的生图工作台项目；版本号保护并发编辑。"""
+
+    __tablename__ = "image_studio_projects"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    owner_user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    title: Mapped[str] = mapped_column(String(200), default="未命名项目")
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    pages: Mapped[list] = mapped_column(JSONBDoc, default=list)
+    shared_selections: Mapped[dict] = mapped_column(JSONBDoc, default=dict, server_default="{}")
+
+
+class ImageStudioDraft(Base):
+    __tablename__ = "image_studio_drafts"
+
+    project_id: Mapped[str] = mapped_column(ForeignKey("image_studio_projects.id", ondelete="CASCADE"), primary_key=True)
+    base_revision: Mapped[int] = mapped_column(Integer)
+    revision: Mapped[int] = mapped_column(Integer)
+    token: Mapped[str] = mapped_column(String(32), default=new_id, server_default="")
+    content: Mapped[dict] = mapped_column(JSONBDoc)
+
+
+class ImageStudioBatch(Base, TimestampMixin):
+    __tablename__ = "image_studio_batches"
+    __table_args__ = (UniqueConstraint("owner_user_id", "idempotency_key", name="uq_image_studio_batch_owner_key"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    owner_user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("image_studio_projects.id"), index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(128))
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    jobs: Mapped[list] = mapped_column(JSONBDoc, default=list)
+
+
 class HanddrawStyle(Base, TimestampMixin):
     """手绘风格库（内置只读）：来自 handdraw-style-prompter 的资源快照。"""
 

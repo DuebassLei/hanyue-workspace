@@ -64,10 +64,14 @@ def test_style_presets_route_is_readonly_and_authenticated(client):
 
 
 def test_new_schema_fields_serialize_to_camel_case():
-    img = schemas.ImageGenerationIn(
-        prompt="a cat", negativePrompt="blurry", seed=12345
+    # 旧 `ImageGenerationIn` 随 `/ai/image-generations` 退役删除；工作台的草稿
+    # schema 承担同样的「负向词/种子按 camelCase 序列化」契约。
+    from app.modules.ai_images import StudioDraft
+
+    img = StudioDraft(
+        subject="a cat", negativePrompt="blurry", seed=12345
     )
-    dumped = img.dump()
+    dumped = img.model_dump(by_alias=True)
     assert dumped["negativePrompt"] == "blurry"
     assert dumped["seed"] == 12345
 

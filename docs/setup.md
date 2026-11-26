@@ -329,9 +329,9 @@ shell / compose 注入的环境变量  >  apps/api/.env  >  代码默认值
 
 ## 4. 启用 AI 生图
 
-默认不启用。未配置供应商时：`POST /ai/image-generations` 的任务明确进入 `failed`，**不会生成占位图**。
+默认不启用。未配置供应商时：`POST /ai/image-studio/generations` 明确返回 `image_provider_unavailable`，**不会生成占位图**。旧入口 `POST /ai/image-generations` 已退役，固定返回 410 `endpoint_retired`。
 
-启用后，`POST /ai/image-generations`、`GET /ai/image-provider/status`、素材图库页都会走真实供应商调用。
+启用后，`POST /ai/image-studio/generations`、`GET /ai/image-provider/status`、图片生成工作台都会走真实供应商调用。工作台还要求模型在模型管理里登记该比例的精确尺寸。
 
 ### 路径 1：环境变量（推荐给部署）
 
@@ -392,8 +392,8 @@ curl -s -H "Authorization: Bearer $TOKEN" "$BASE/ai/image-provider/status"
 # 期望 {"available":true,"modelCode":"...","note":"已配置图像生成供应商"}
 
 JOB=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"prompt":"一张简洁的科技感封面","aspectRatio":"3:4","count":1}' \
-  "$BASE/ai/image-generations" \
+  -d '{"scene":{"subject":"一张简洁的科技感封面"},"aspectRatio":"3:4","count":1}' \
+  "$BASE/ai/image-studio/generations" \
   | ./.venv/Scripts/python.exe -c "import sys,json; print(json.load(sys.stdin)['jobId'])")
 
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/jobs/$JOB"
@@ -410,12 +410,12 @@ $headers = @{ Authorization = "Bearer $($login.token)" }
 
 Invoke-RestMethod -Headers $headers -Uri "$base/ai/image-provider/status"
 $job = Invoke-RestMethod -Method Post -Headers $headers `
-  -ContentType "application/json" -Uri "$base/ai/image-generations" `
-  -Body '{"prompt":"一张简洁的科技感封面","aspectRatio":"3:4","count":1}'
+  -ContentType "application/json" -Uri "$base/ai/image-studio/generations" `
+  -Body '{"scene":{"subject":"一张简洁的科技感封面"},"aspectRatio":"3:4","count":1}'
 Invoke-RestMethod -Headers $headers -Uri "$base/jobs/$($job.jobId)"
 ```
 
-界面验证：打开「素材图库」页 → 顶部显示「已配置图像生成供应商」→ 填提示词生成 → 任务列表变 `succeeded` → 素材网格出现新图片。任务列表每几秒轮询 `GET /jobs`，断线后凭 `jobId` 也能恢复状态。
+界面验证：打开「图片生成」页（`/images`，工作台）→ 选择模型与比例（需已登记精确尺寸）→ 填写画面内容 → 预览提示词 → 提交生成 → 任务变 `succeeded` 后结果图与「最近生成」画廊出现新图。断线后凭 `jobId` 也能恢复状态。
 
 ### 错误码对照
 

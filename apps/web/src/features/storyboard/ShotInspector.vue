@@ -16,6 +16,9 @@ const imageProviders = ref([])
 const imageModelId = ref('')
 const imageModelsLoading = ref(false)
 const imageModelOptions = computed(() => providerOptions(imageProviders.value))
+const aspectRatio = ref('3:4')
+const aspectOptions = computed(() => Object.keys(selectedImageProvider.value?.supportedImageSizes || {}).map((value) => ({ label: value, value })))
+const aspectValid = computed(() => aspectOptions.value.some((item) => item.value === aspectRatio.value))
 const selectedImageProvider = computed(
   () => imageProviders.value.find((item) => (item.modelId || '') === imageModelId.value) || null,
 )
@@ -78,6 +81,7 @@ async function generate(stage) {
   try {
     const response = await api.post(`/storyboards/shots/${props.shot.id}/generate-${stage}`, {
       modelId: imageModelId.value || null,
+      aspectRatio: aspectRatio.value,
     })
     emit(stage === 'sketch' ? 'generate-sketch' : 'generate-final', response)
     emit('generation-queued', applyGenerationQueued(props.shot, stage, response))
@@ -144,10 +148,11 @@ async function copy(kind) {
         />
         <p class="field-hint">{{ imageModelHint }}</p>
       </div>
+      <div class="field"><label>图片比例</label><n-select v-model:value="aspectRatio" :options="aspectOptions" :disabled="generationActive" placeholder="请选择模型支持的比例" aria-label="分镜图片比例" /><p v-if="!aspectValid" class="field-hint">当前比例未获模型支持，请选择已登记的精确比例；若无选项，请在模型管理配置尺寸。</p></div>
       <div v-if="error" class="inline-error">{{ error }}</div>
       <p v-if="activeStyleLabel" class="field-hint">当前组级统一风格：{{ activeStyleLabel }}；新生成的镜头会套用此风格，已有镜头需重新生成才会变化。</p>
       <div v-if="generationActive" class="generation-status" role="status" aria-live="polite"><span class="generation-spinner" aria-hidden="true"></span><span>{{ props.shot.sketchStatus === 'queued' ? '草图排队中' : props.shot.finalStatus === 'queued' ? '正式图排队中' : props.shot.sketchStatus === 'generating' ? '草图绘制中' : '正式图绘制中' }}</span></div>
-      <div class="generate-actions"><n-button type="primary" :loading="busy === 'sketch' || ['queued', 'generating'].includes(props.shot.sketchStatus)" :disabled="busy !== '' || generationActive || !imageModelOptions.length" @click="generate('sketch')">{{ props.shot.sketchStatus === 'queued' ? '草图排队中' : props.shot.sketchStatus === 'generating' ? '草图绘制中' : '生成草图' }}</n-button><n-button secondary :loading="busy === 'final' || ['queued', 'generating'].includes(props.shot.finalStatus)" :disabled="busy !== '' || generationActive || !props.shot.sketchAssetId || !imageModelOptions.length" @click="generate('final')">{{ props.shot.finalStatus === 'queued' ? '正式图排队中' : props.shot.finalStatus === 'generating' ? '正式图绘制中' : '生成正式候选' }}</n-button></div>
+      <div class="generate-actions"><n-button type="primary" :loading="busy === 'sketch' || ['queued', 'generating'].includes(props.shot.sketchStatus)" :disabled="busy !== '' || generationActive || !imageModelOptions.length || !aspectValid" @click="generate('sketch')">{{ props.shot.sketchStatus === 'queued' ? '草图排队中' : props.shot.sketchStatus === 'generating' ? '草图绘制中' : '生成草图' }}</n-button><n-button secondary :loading="busy === 'final' || ['queued', 'generating'].includes(props.shot.finalStatus)" :disabled="busy !== '' || generationActive || !props.shot.sketchAssetId || !imageModelOptions.length || !aspectValid" @click="generate('final')">{{ props.shot.finalStatus === 'queued' ? '正式图排队中' : props.shot.finalStatus === 'generating' ? '正式图绘制中' : '生成正式候选' }}</n-button></div>
       <p class="field-hint">{{ props.shot.sketchStatus === 'failed' ? props.shot.sketchError : props.shot.finalStatus === 'failed' ? props.shot.finalError : '正式图会锁住草图构图，只提高完成度。' }}</p>
       <button v-if="images.length" class="open-viewer" type="button" @click="openPreview(0)">⤢ 放大查看本镜 {{ images.length }} 张图片与提示词</button>
       <div v-if="props.shot.finalUrls?.length" class="candidate-grid">
@@ -168,7 +173,7 @@ async function copy(kind) {
 .generated-text { margin:0 0 4px; padding:9px; max-height:210px; overflow:auto; white-space:pre-wrap; word-break:break-word; background:var(--paper-hover); border:1px solid var(--paper-line); color:var(--paper-ink-soft); font:11px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace; user-select:text; }
 .generate-actions { display:flex; flex-direction:column; gap:8px; margin-top:12px; }.generation-status { display:flex; align-items:center; gap:8px; margin-top:14px; padding:9px 10px; border:1px solid var(--paper-warning-line); background:var(--paper-warning-soft); color:var(--paper-warning); font-size:12px; }.generation-spinner { width:12px; height:12px; border:2px solid var(--paper-warning-line); border-top-color:var(--paper-warning); border-radius:50%; animation:storyboard-spin 1s linear infinite; }.inline-error { color:var(--paper-danger); font-size:12px; padding:8px 0; }
 .open-viewer { width:100%; margin-top:12px; padding:9px 10px; border:1px solid var(--paper-accent-line); background:var(--paper-accent-tint); color:var(--paper-accent); font-size:12px; text-align:left; cursor:pointer; }.open-viewer:hover { border-color:var(--paper-accent); }
-.candidate-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; margin-top:10px; }.candidate-grid button { padding:0; border:1px solid var(--paper-line-strong); background:var(--paper-sunken); cursor:zoom-in; }.candidate-grid button:hover { border-color:var(--paper-accent); }.candidate-grid img { width:100%; aspect-ratio:3/4; object-fit:cover; display:block; }
+.candidate-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; margin-top:10px; }.candidate-grid button { padding:0; border:1px solid var(--paper-line-strong); background:var(--paper-sunken); cursor:zoom-in; }.candidate-grid button:hover { border-color:var(--paper-accent); }.candidate-grid img { width:100%; aspect-ratio:3/4; object-fit:contain; display:block; }
 @keyframes storyboard-spin { to { transform:rotate(360deg); } }
 @media(prefers-reduced-motion:reduce) { .generation-spinner { animation:none; } }
 </style>

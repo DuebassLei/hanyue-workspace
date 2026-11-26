@@ -6,6 +6,7 @@ import {
   NModal, NSelect, NSpace, NSwitch,
 } from 'naive-ui'
 import { api, fetchBlobUrl } from '../api/client'
+import { providerOptions, resolveSelectedModelId } from '../composables/imageProviders.js'
 import { usePermission } from '../composables/usePermission'
 import { toast } from '../ui/feedback'
 
@@ -36,6 +37,9 @@ const ASPECT_OPTIONS = [
   { label: '16:9', value: '16:9' },
   { label: '9:16', value: '9:16' },
 ]
+// 兼容旧库数据：未登记精确尺寸的模型按常用比例提供选项；
+// 服务端仍按 exact_image_sizes 校验，未登记的比例会明确 400，不静默降级。
+const FALLBACK_RATIOS = ['3:4', '1:1', '16:9', '9:16']
 
 const prompts = ref([])
 const loading = ref(true)
@@ -51,16 +55,35 @@ const saving = ref(false)
 const form = reactive({
   title: '', category: DEFAULT_CATEGORY, tags: '', content: '', negativeContent: '',
   promptType: 'normal', summary: '', sortOrder: 0, enabled: true,
-  aspectRatio: '3:4', previewAssetIds: [],
+  previewAssetIds: [],
 })
 
-// 示例图生成状态
+// 示例图生成状态（image-studio 契约：模型 + 精确比例，服务端编译校验）
 const previewBusy = ref(false)
 const previewStatus = ref('') // queued / succeeded / failed
 const previewMessage = ref('')
 let previewJobId = ''
 let previewPollTimer = null
 let previewPollRounds = 0
+
+// 生图模型 / 比例选择：与创作空间共用 /ai/image-provider/status
+const providers = ref([])
+const providersLoading = ref(false)
+const selectedModelId = ref('')
+const aspectRatio = ref('3:4')
+
+const modelOptions = computed(() => providerOptions(providers.value))
+// 当前模型登记的精确尺寸比例；未登记时回落到常用比例（服务端仍会校验）
+const supportedRatios = computed(() => {
+  const provider = providers.value.find((item) => (item.modelId || '') === selectedModelId.value)
+  const ratios = Object.keys(provider?.supportedImageSizes || {})
+  return ratios.length ? ratios : FALLBACK_RATIOS
+})
+const ratioOptions = computed(() =>
+  [...new Set([...ASPECT_OPTIONS.map((item) => item.value), ...supportedRatios.value])]
+    .filter((ratio) => supportedRatios.value.includes(ratio))
+    .map((ratio) => ({ label: ratio, value: ratio })),
+)
 
 const previewModalOpen = ref(false)
 const previewImage = ref('')
@@ -132,6 +155,27 @@ function applyQueryType() {
 
 watch(() => route.query.type, applyQueryType)
 
+// 切换模型后当前比例可能不再受支持；回落到已登记比例的第一个，避免提交必 400 的请求
+watch([selectedModelId, supportedRatios], () => {
+  if (!supportedRatios.value.includes(aspectRatio.value)) {
+    aspectRatio.value = supportedRatios.value[0] || '3:4'
+  }
+})
+
+async function loadProviders() {
+  providersLoading.value = true
+  try {
+    const status = await api.get('/ai/image-provider/status')
+    providers.value = status.providers || []
+    selectedModelId.value = resolveSelectedModelId(providers.value, selectedModelId.value)
+  } catch {
+    // 状态查询失败不阻断编辑；生成时会拿到服务端的明确报错
+    providers.value = []
+  } finally {
+    providersLoading.value = false
+  }
+}
+
 function resetFilter() {
   keyword.value = ''
   activeType.value = ''
@@ -153,7 +197,6 @@ function openCreate() {
   form.summary = ''
   form.sortOrder = 0
   form.enabled = true
-  form.aspectRatio = '3:4'
   form.previewAssetIds = []
   previewStatus.value = ''
   previewMessage.value = ''
@@ -171,7 +214,6 @@ function openEdit(item) {
   form.summary = item.summary || ''
   form.sortOrder = item.sortOrder || 0
   form.enabled = item.enabled !== false
-  form.aspectRatio = '3:4'
   form.previewAssetIds = [...(item.previewAssetIds || [])]
   previewStatus.value = ''
   previewMessage.value = ''
@@ -294,16 +336,26 @@ async function generatePreview() {
     error.value = '请先填写正向提示词内容'
     return
   }
+  if (Array.from(form.content.trim()).length > 4000 || Array.from(form.negativeContent.trim()).length > 2000) {
+    error.value = '生成示例图时，正向提示词最多 4000 字，负向提示词最多 2000 字。'
+    return
+  }
   error.value = ''
   previewBusy.value = true
   previewStatus.value = 'queued'
   previewMessage.value = '已提交生图任务，等待出图…'
   try {
-    const res = await api.post('/ai/image-generations', {
-      prompt: form.content.trim(),
-      negativePrompt: form.negativeContent.trim() || null,
-      aspectRatio: form.aspectRatio,
-      purpose: form.promptType === 'cover' ? 'cover' : 'inline',
+    // image-studio 契约：结构化 scene 由服务端编译，模型与精确比例由服务端校验
+    const res = await api.post('/ai/image-studio/generations', {
+      scene: {
+        subject: form.content.trim(),
+        negativePrompt: form.negativeContent.trim(),
+        references: [],
+        selections: {},
+        pageSelections: {},
+      },
+      modelId: selectedModelId.value || '__env__',
+      aspectRatio: aspectRatio.value,
       count: 1,
     })
     previewJobId = res.jobId
@@ -362,6 +414,7 @@ async function copyPrompt(item) {
 onMounted(() => {
   applyQueryType()
   load()
+  loadProviders()
 })
 onBeforeUnmount(() => {
   stopPreviewPoll()
@@ -552,10 +605,20 @@ onBeforeUnmount(() => {
           <div class="row prompt-editor-preview-head">
             <span class="field-label">示例图</span>
             <n-select
-              v-model:value="form.aspectRatio"
-              :options="ASPECT_OPTIONS"
+              v-model:value="selectedModelId"
+              class="prompt-model-select"
+              :options="modelOptions"
+              :loading="providersLoading"
               size="small"
-              style="width: 120px"
+              placeholder="生图模型"
+              aria-label="生图模型"
+            />
+            <n-select
+              v-model:value="aspectRatio"
+              :options="ratioOptions"
+              size="small"
+              style="width: 110px"
+              aria-label="生成比例"
             />
             <n-button
               size="small"
@@ -566,7 +629,7 @@ onBeforeUnmount(() => {
             >生成示例图</n-button>
           </div>
           <p class="field-hint">
-            封面比例 2.35:1 暂未被供应商尺寸表支持，示例图将回落为 3:4（已明示，不静默声称支持）。
+            示例图通过生图工作台契约提交：比例按当前模型登记的精确尺寸校验，未登记的比例会被服务端拒绝。
           </p>
           <p v-if="previewMessage" class="field-hint" :class="{ 'is-error': previewStatus === 'failed' }">
             {{ previewMessage }}
@@ -776,6 +839,10 @@ onBeforeUnmount(() => {
   gap: var(--space-2);
   align-items: center;
 }
+.prompt-model-select {
+  width: 200px;
+  max-width: 40vw;
+}
 /* Catalog layout: filters stay compact while content gets room to breathe. */
 .page-head { align-items: center; padding-bottom: 22px; border-bottom: 1px solid var(--color-border); }
 .page-title { font-size: 26px; letter-spacing: .02em; }
@@ -795,6 +862,7 @@ onBeforeUnmount(() => {
 @media (max-width: 767px) {
   .page-head { align-items: flex-start; }
   .prompt-editor-row { grid-template-columns: minmax(0, 1fr); }
+  .prompt-model-select { width: 100%; max-width: none; }
 }
 .prompt-tabs { margin: 14px 0 10px; }
 .prompt-tabs :deep(.n-button) { border-radius: 999px; }

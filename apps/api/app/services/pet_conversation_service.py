@@ -41,7 +41,8 @@ class PetConversationService:
         if not message:
             raise ApiError("empty_message", "请输入消息", 422)
         skill_ids = conversation.active_skill_ids if active_skill_ids is None else active_skill_ids
-        instructions = author_skills.build_system_prompt(self.db, conversation.owner_user_id, skill_ids)
+        if active_skill_ids is not None:
+            author_skills.build_system_prompt(self.db, conversation.owner_user_id, active_skill_ids)
         intent, confidence = IntentClassifier.classify(message)
         entities = IntentClassifier.extract_entities(message, intent)
         metadata = {"action": intent, "confidence": confidence}
@@ -64,6 +65,11 @@ class PetConversationService:
                                    "body_truncated": len(body) > 10000}
             response = "动态卡片已生成。"
         else:
+            from . import studio_pipeline
+            instructions = studio_pipeline.writer_style_prompt(
+                self.db, conversation.owner_user_id, article.writer_style)
+            instructions += "\n\n" + author_skills.build_system_prompt(
+                self.db, conversation.owner_user_id, skill_ids)
             source_parts = []
             urls = entities.get("urls", [])
             if len(urls) > 5:

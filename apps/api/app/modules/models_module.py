@@ -55,6 +55,7 @@ def _model_out(
     default_id: str | None = None,
 ) -> schemas.CatalogOut:
     connection = db.get(models.ModelConnection, entry.connection_id) if db else None
+    raw_edits = (entry.options or {}).get("supportsEdits")
     return schemas.CatalogOut(
         id=entry.id,
         model_code=entry.model_code,
@@ -63,6 +64,8 @@ def _model_out(
         supported_image_sizes=image_provider.exact_image_sizes({"supportedImageSizes": (entry.options or {}).get("supportedImageSizes")}),
         enabled=entry.enabled,
         supports_streaming=entry.supports_streaming,
+        # 三态口径与 image_provider.provider_supports_edits 一致：仅接受 bool，其余（缺省/脏值）一律视为未知
+        supports_edits=raw_edits if isinstance(raw_edits, bool) else None,
         connection_id=entry.connection_id,
         connection_name=connection.display_name if connection else None,
         connection_status=connection.status if connection else None,
@@ -139,8 +142,12 @@ def update_connection(
 ) -> schemas.ConnectionOut:
     conn = _authorize_connection(db.get(models.ModelConnection, connection_id), user, db, request, "model.connection.update")
     data = payload.model_dump(exclude_unset=True)
+    old_url = conn.base_url
+    old_provider_type = conn.provider_type
+    credential_changed = False
     if "api_key" in data:
         new_key = (data.pop("api_key") or "").strip()
+        credential_changed = new_key != (decrypt_secret(conn.credential_ciphertext) or "")
         # 传空字符串表示「清空凭据」；不传该字段表示保持原密钥不变
         conn.credential_ciphertext = encrypt_secret(new_key) if new_key else ""
         conn.status = "untested" if new_key else "missing_credential"
@@ -153,6 +160,10 @@ def update_connection(
         raise ApiError("invalid_display_name", "连接名称不能为空")
     for key, value in data.items():
         setattr(conn, key, value)
+    if credential_changed or conn.base_url != old_url or conn.provider_type != old_provider_type:
+        for entry in db.scalars(select(models.ModelCatalogEntry).where(models.ModelCatalogEntry.connection_id == conn.id)):
+            if "supportsEdits" in (entry.options or {}):
+                entry.options = {k: v for k, v in entry.options.items() if k != "supportsEdits"}
     db.commit()
     return _connection_out(conn, db)
 
@@ -330,6 +341,23 @@ def _validate_image_sizes(sizes: dict[str, str], capabilities: list[str]) -> dic
     return sizes
 
 
+def _apply_supports_edits(options: dict, value, capabilities: list[str]) -> dict:
+    """把三态 supportsEdits 落到 options 上，返回新的 options 字典。
+
+    True/False 是用户的显式确认（覆盖自动探测结论）；None 表示「未知」——
+    显式传 null 会移除该键，让生成链路回落到失败后自动探测。
+    未传该字段时不进入本函数，已存的探测结论原样保留。
+    """
+    if value is not None and "image.generate" not in (capabilities or []):
+        raise ApiError("invalid_supports_edits", "只有生图模型可以登记参考图编辑能力")
+    options = dict(options or {})
+    if value is None:
+        options.pop("supportsEdits", None)
+    else:
+        options["supportsEdits"] = bool(value)
+    return options
+
+
 @router.post("/models/catalog", response_model=schemas.CatalogOut, status_code=201, dependencies=_ADMIN_ONLY)
 def add_catalog(
     payload: schemas.CatalogIn, user: CurrentUser, db: DbSession, request: Request
@@ -341,7 +369,11 @@ def add_catalog(
         display_name=payload.display_name or payload.model_code,
         capabilities=payload.capabilities,
         supports_streaming=payload.supports_streaming,
-        options={"supportedImageSizes": _validate_image_sizes(payload.supported_image_sizes, payload.capabilities)},
+        options=_apply_supports_edits(
+            {"supportedImageSizes": _validate_image_sizes(payload.supported_image_sizes, payload.capabilities)},
+            payload.supports_edits,
+            payload.capabilities,
+        ),
     )
     db.add(entry)
     db.commit()
@@ -359,13 +391,26 @@ def update_catalog(
     data = payload.model_dump(exclude_unset=True)
     if "model_code" in data and not str(data["model_code"] or "").strip():
         raise ApiError("invalid_model_code", "模型代号不能为空")
+    if "model_code" in data and data["model_code"] != entry.model_code and "supports_edits" not in data:
+        entry.options = {k: v for k, v in (entry.options or {}).items() if k != "supportsEdits"}
     if "supported_image_sizes" in data:
         sizes = data.pop("supported_image_sizes")
         if sizes is None:
             raise ApiError("invalid_image_sizes", "图片尺寸配置不能为 null，请用空对象清空")
         entry.options = {**(entry.options or {}), "supportedImageSizes": _validate_image_sizes(sizes, data.get("capabilities") or entry.capabilities or [])}
+    if "supports_edits" in data:
+        # 三态：True/False 显式确认（覆盖自动探测），null 重置回「未知」走自动探测；
+        # 未传该字段则不动 options 里已存的探测结论。
+        entry.options = _apply_supports_edits(
+            entry.options,
+            data.pop("supports_edits"),
+            data.get("capabilities") or entry.capabilities or [],
+        )
     for key, value in data.items():
         setattr(entry, key, value)
+    # 编辑能力是生图模型的属性：改成文本模型时旧结论失去意义，清掉避免改回生图时复活
+    if "image.generate" not in (entry.capabilities or []) and (entry.options or {}).get("supportsEdits") is not None:
+        entry.options = {k: v for k, v in (entry.options or {}).items() if k != "supportsEdits"}
     db.commit()
     return _model_out(entry, db, ai_gateway.describe_default_model(db, user.id)["id"])
 

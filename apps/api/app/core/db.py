@@ -60,6 +60,7 @@ def get_db() -> Iterator[Session]:
 # ② 需要精确控制 DDL 的列（如 is_active 的默认值语义）。新写代码优先在模型上
 # 加 server_default，让自动同步成为唯一路径。
 _ADDED_COLUMNS: list[tuple[str, str, str]] = [
+    ("image_studio_drafts", "token", "VARCHAR(32) NOT NULL DEFAULT ''"),
     # 正式登录：邮箱密码。历史库没有这些列，必须在这里补（create_all 只管新表）
     ("users", "email", "VARCHAR(190)"),
     ("users", "password_hash", "VARCHAR(255)"),
@@ -123,6 +124,7 @@ _ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("studio_articles", "writer_style", "VARCHAR(32) DEFAULT 'tutorial'"),
     # 角色库：AI 生成的候选参考图（采用前挂在角色卡上）
     ("characters", "pending_images", "JSON"),
+    ("image_studio_projects", "shared_selections", "JSON NOT NULL DEFAULT '{}'"),
 ]
 
 # 已存在列的加宽：(表名, 列名, 新类型)。PG 的 varchar→text 是纯元数据变更，不重写行；

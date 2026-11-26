@@ -24,14 +24,14 @@ import io
 import zipfile
 
 from fastapi import APIRouter, Depends, Query, Response
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select, update
 
 from .. import models, schemas
 from ..core import pagination, queue
 from ..core.config import get_settings
 from ..core.deps import ApiError, CurrentUser, DbSession, default_workspace, not_found
 from ..core.security import sign_asset_url
-from ..services import sticker_styles
+from ..services import image_job_submission, image_provider, sticker_styles, studio_media
 from ..services.image_service import storage_path
 
 from ..core.rbac import require_permission
@@ -94,16 +94,27 @@ def _sync_images_from_jobs(db, images) -> bool:
         if job is None:
             continue
         if job.status == "failed":
-            img.status = "failed"
-            img.error_code = job.error_code or "job_failed"
-            changed = True
+            values = {"status": "failed", "error_code": job.error_code or "job_failed"}
         elif job.status == "succeeded":
             asset_ids = (job.result or {}).get("assetIds") or []
-            if not img.asset_id and asset_ids:
-                img.asset_id = asset_ids[0]
-            img.status = "succeeded"
-            img.error_code = None
-            changed = True
+            values = {"status": "succeeded", "error_code": None}
+            if asset_ids:
+                values["asset_id"] = func.coalesce(models.StickerImage.asset_id, asset_ids[0])
+        else:
+            continue
+        updated = db.execute(
+            update(models.StickerImage)
+            .where(
+                models.StickerImage.id == img.id,
+                models.StickerImage.job_id == job.id,
+                models.StickerImage.status.notin_(_IMAGE_TERMINAL),
+            )
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        changed = bool(updated) or changed
+        # Even a lost CAS must not leave the caller with stale job ownership.
+        db.expire(img)
     if changed:
         db.commit()
     return changed
@@ -145,6 +156,7 @@ def _set_out(
         cover_url=_signed_url(cover) if cover else None,
         anchor_desc=str((row.meta_json or {}).get("anchor_desc") or ""),
         image_model_id=_stored_image_model_id(row),
+        image_aspect_ratio=(row.meta_json or {}).get("imageAspectRatio"),
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -188,7 +200,7 @@ def _prompt_applied(img: models.StickerImage) -> bool:
     return not img.generated_prompt or img.frame_prompt == img.generated_prompt
 
 
-def _requeue_image(db, user, row, images, target, *, clear_asset: bool) -> None:
+def _requeue_image(db, user, row, images, target, *, clear_asset: bool) -> str:
     """把单张图重新入队（调用方负责状态/空闲校验）。
 
     clear_asset 用于「描述变了」：旧素材与新描述不对应，必须摘掉，
@@ -206,6 +218,7 @@ def _requeue_image(db, user, row, images, target, *, clear_asset: bool) -> None:
     target.error_code = None
     if row.status != "done":
         row.status = "generating"
+    return job_id
 
 
 @router.get("/sticker-styles", response_model=schemas.StickerStylesOut)
@@ -377,9 +390,12 @@ def patch_sticker_image(
     # 可复用秒过；succeeded 行保留当前图，等用户勾选重画。
     if prompt_changed and not payload.regenerate and target.status in ("pending", "failed"):
         target.asset_id = None
-    if prompt_changed and payload.regenerate:
-        _requeue_image(db, user, row, images, target, clear_asset=True)
+    job_id = None
+    if payload.regenerate:
+        job_id = _requeue_image(db, user, row, images, target, clear_asset=True)
     db.commit()
+    if job_id:
+        queue.dispatch(job_id)
     detail = _set_out(db, row, _images(db, row.id), with_images=True)
     detail.images = [_image_out(img) for img in _images(db, row.id)]
     return detail
@@ -494,6 +510,10 @@ def _job_payload(
         "stickerImageId": img.id,
     }
     model_id = _stored_image_model_id(row)
+    ratio = (row.meta_json or {}).get("imageAspectRatio")
+    if ratio:
+        payload["aspectRatio"] = ratio
+        payload["exactAspect"] = True
     if model_id:
         payload["modelId"] = model_id
     if reference_asset_ids:
@@ -507,16 +527,15 @@ def _job_payload(
 def _enqueue_image_job(
     db, user, row: models.StickerSet, img: models.StickerImage, reference_asset_ids: list[str]
 ) -> str:
-    job_id = queue.enqueue(
+    job = image_job_submission.submit(
         db,
         owner_user_id=user.id,
-        queue="ai-image",
-        kind="image-generation",
+        transactional=True,
         payload=_job_payload(row, img, reference_asset_ids, chain=False),
     )
     # 记下这一刻的文案：之后改描述但未重画时，retry 不能拿旧 payload 再跑一遍
     img.generated_prompt = img.frame_prompt
-    return job_id
+    return job.id
 
 
 @router.patch("/stickers/{set_id}/image-model", response_model=schemas.StickerSetOut)
@@ -527,7 +546,25 @@ def set_image_model(
     row = _load_set(db, user, set_id)
     if row.status == "deleted":
         raise ApiError("invalid_transition", "已删除的贴图集不能改生图模型", status_code=409)
-    _remember_image_model(row, payload.model_id)
+    if payload.aspect_ratio is not None or (row.meta_json or {}).get("imageAspectRatio"):
+        _reject_if_chain_active(db, user, row.id)
+        images = _images(db, row.id)
+        if any(img.status in ("queued", "generating") for img in images):
+            raise ApiError("invalid_transition", "生成期间不能更改生图设置", status_code=409)
+    ratio = None
+    model_id = payload.model_id
+    if payload.aspect_ratio is not None:
+        if not model_id:
+            provider = image_provider.resolve_image_provider(db, user.id)
+            model_id = (provider.get("modelId") or "__env__") if provider else None
+        ratio = studio_media.require_model_ratio(db, user.id, model_id, payload.aspect_ratio)
+    _remember_image_model(row, model_id)
+    meta = dict(row.meta_json or {})
+    if ratio:
+        meta["imageAspectRatio"] = ratio
+    else:
+        meta.pop("imageAspectRatio", None)
+    row.meta_json = meta or None
     db.commit()
     return _set_out(db, row, _images(db, row.id), with_images=True)
 
@@ -560,6 +597,7 @@ def generate_anchor(set_id: str, user: CurrentUser, db: DbSession) -> schemas.St
     if row.status != "done":
         row.status = "generating"
     db.commit()
+    queue.dispatch(job_id)
     detail = _set_out(db, row, _images(db, row.id), with_images=True)
     detail.images = [_image_out(img) for img in _images(db, row.id)]
     return detail
@@ -601,9 +639,9 @@ def generate_rest(
     if batch:
         # 串行链：同集合逐张执行，前一张落定后由 chain_next_if_done 接力投递下一单
         payloads = [_job_payload(row, img, [anchor.asset_id], chain=True) for img in batch]
-        job_ids = queue.enqueue_chain(
-            db, owner_user_id=user.id, queue="ai-image", kind="image-generation", payloads=payloads
-        )
+        job_ids = [image_job_submission.submit(
+            db, owner_user_id=user.id, payload=payload, transactional=True
+        ).id for payload in payloads]
         for img, job_id in zip(batch, job_ids):
             img.status = "queued"
             img.job_id = job_id
@@ -624,6 +662,8 @@ def generate_rest(
         # 仅在确有入队时改状态，避免把终态集合无谓拉回 generating
         row.status = "generating"
     db.commit()
+    if batch:
+        queue.dispatch(job_ids[0])
     return _set_out(db, row, _images(db, row.id), with_images=True)
 
 
@@ -657,6 +697,7 @@ def retry_image(
     if row.status != "done":
         row.status = "generating"
     db.commit()
+    queue.dispatch(job_id)
     detail = _set_out(db, row, _images(db, row.id), with_images=True)
     detail.images = [_image_out(img) for img in _images(db, row.id)]
     return detail
@@ -688,9 +729,9 @@ def retry_failed(set_id: str, user: CurrentUser, db: DbSession) -> schemas.Stick
     payloads = [
         _job_payload(row, img, [] if img is anchor else references, chain=True) for img in batch
     ]
-    job_ids = queue.enqueue_chain(
-        db, owner_user_id=user.id, queue="ai-image", kind="image-generation", payloads=payloads
-    )
+    job_ids = [image_job_submission.submit(
+        db, owner_user_id=user.id, payload=payload, transactional=True
+    ).id for payload in payloads]
     for img, job_id in zip(batch, job_ids):
         img.status = "queued"
         img.job_id = job_id
@@ -699,6 +740,7 @@ def retry_failed(set_id: str, user: CurrentUser, db: DbSession) -> schemas.Stick
     if row.status != "done":
         row.status = "generating"
     db.commit()
+    queue.dispatch(job_ids[0])
     return _set_out(db, row, _images(db, row.id), with_images=True)
 
 

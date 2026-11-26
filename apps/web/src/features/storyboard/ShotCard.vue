@@ -54,7 +54,7 @@ function openPreview() {
 .shot-main { display:grid; grid-template-columns:154px minmax(0,1fr) auto; align-items:center; gap:16px; width:100%; padding:12px 14px; border:0; background:transparent; text-align:left; color:inherit; font:inherit; cursor:pointer; }
 .shot-main:focus-visible { outline:2px solid var(--paper-accent); outline-offset:-2px; }
 .frame-preview { display:block; position:relative; width:100%; padding:0; aspect-ratio:4/3; overflow:hidden; background:var(--paper-sunken); border:1px solid var(--paper-line-strong); cursor:zoom-in; }
-.frame-preview img { width:100%; height:100%; object-fit:cover; display:block; }
+.frame-preview img { width:100%; height:100%; object-fit:contain; display:block; }
 .zoom-mark { position:absolute; right:5px; bottom:5px; display:grid; place-items:center; width:22px; height:22px; background:var(--paper-scrim-strong); color:var(--paper-on-scrim); font-size:13px; opacity:0; transition:opacity .15s ease; }
 .frame-preview:hover .zoom-mark,.frame-preview:focus-visible .zoom-mark { opacity:1; }
 .frame-preview:focus-visible { outline:2px solid var(--paper-accent); outline-offset:2px; }

@@ -34,7 +34,7 @@ const sections = [
 const ASPECTS = ['2.35:1', '16:9', '4:3', '1:1', '3:4', '9:16']
 const capabilities = ref(null)
 const capabilityError = ref('')
-const aspectOptions = computed(() => ASPECTS.map((value) => ({ label: `${value}${capabilities.value?.ratios?.includes(value) ? '' : '（未确认）'}`, value, disabled: !capabilities.value?.ratios?.includes(value) })))
+const aspectOptions = computed(() => (capabilities.value?.ratios || []).map((value) => ({ label: value, value })))
 const styles = [
   { label: '不指定风格', value: '' },
   { label: '写实摄影', value: '写实摄影，真实光影，细节丰富' },

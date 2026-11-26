@@ -26,7 +26,7 @@ from sqlalchemy import select, text as sql_text
 
 from .. import models
 from ..core.db import SessionLocal
-from . import ai_gateway, article_blocks as AB, article_quality as AQ, studio_repo, wechat_layout_engine
+from . import ai_gateway, author_skills, article_blocks as AB, article_quality as AQ, studio_repo, wechat_layout_engine
 
 SKILL_DIR = Path(__file__).resolve().parent.parent / "resources" / "studio_skills"
 STYLE_DIR = SKILL_DIR / "styles"
@@ -140,6 +140,75 @@ def writer_styles() -> list[dict]:
         }
     rank = {slug: index for index, slug in enumerate(STYLE_ORDER)}
     return sorted(found.values(), key=lambda item: (rank.get(item["value"], len(rank)), item["value"]))
+
+
+def ensure_user_styles(db, user_id: str) -> dict:
+    """一次性为用户迁移旧内置档；映射保留为墓碑，删除后不重建。"""
+    key = f"studio.styles.{user_id}"
+    marker = db.get(models.AppSetting, key)
+    if marker:
+        return dict(marker.value or {})
+    if db.get_bind().dialect.name == "sqlite":
+        db.flush()
+    # Serialize initialization on PostgreSQL; SQLite acquires the write lock explicitly.
+    if db.get_bind().dialect.name == "sqlite":
+        db.execute(sql_text("UPDATE users SET id = id WHERE id = :id"), {"id": user_id})
+    else:
+        db.scalar(select(models.User).where(models.User.id == user_id).with_for_update())
+    marker = db.get(models.AppSetting, key)
+    if marker:
+        return dict(marker.value or {})
+    mapping = {}
+    for item in writer_styles():
+        slug = item["value"]
+        skill = models.AuthorSkill(owner_user_id=user_id,
+            name=author_skills._unique_name(db, user_id, item["label"]),
+            skill_type="writing", description=item["hint"], summary=item["hint"],
+            config=author_skills.normalize_config("writing", {"instructions": load_writer_style(slug)}),
+            source="manual", status="ready", version=1)
+        db.add(skill)
+        db.flush()
+        author_skills._revision(db, skill, "manual", "迁移内置写作风格")
+        mapping[slug] = skill.id
+    db.add(models.AppSetting(key=key, value=mapping))
+    rows = db.scalars(select(models.StudioArticle).where(models.StudioArticle.owner_user_id == user_id)).all()
+    for row in rows:
+        if row.writer_style in mapping:
+            row.writer_style = mapping[row.writer_style]
+    db.commit()
+    return mapping
+
+
+def resolve_writer_style(db, user_id: str, value: str | None) -> str:
+    mapping = ensure_user_styles(db, user_id)
+    if not value or not str(value).strip():
+        preferred = db.get(models.AuthorSkill, mapping.get(DEFAULT_WRITER_STYLE, ""))
+        if preferred and preferred.owner_user_id == user_id and preferred.skill_type == "writing" and preferred.status == "ready":
+            return preferred.id
+        available = author_skills.list_skills(db, user_id, "writing")
+        chosen = next((skill for skill in available if skill.status == "ready"), None)
+        if chosen:
+            return chosen.id
+        from ..core.deps import ApiError
+        raise ApiError("invalid_writer_style", "没有可用写作风格，请先在技能中心创建。", 400)
+    value = str(value).strip()
+    skill_id = mapping.get(value, value)
+    skill = db.get(models.AuthorSkill, skill_id)
+    if not skill or skill.owner_user_id != user_id or skill.skill_type != "writing" or skill.status != "ready":
+        from ..core.deps import ApiError
+        raise ApiError("invalid_writer_style", "写作风格不存在或不可用，请重新选择。", 400)
+    return skill.id
+
+
+def user_writer_styles(db, user_id: str) -> list[dict]:
+    ensure_user_styles(db, user_id)
+    return [{"value": skill.id, "label": skill.name, "hint": skill.summary or skill.description}
+            for skill in author_skills.list_skills(db, user_id, "writing") if skill.status == "ready"]
+
+
+def writer_style_prompt(db, user_id: str, value: str | None) -> str:
+    skill_id = resolve_writer_style(db, user_id, value)
+    return author_skills.compile_skill(author_skills.get_skill(db, user_id, skill_id))
 
 
 def has_writer_style(name: str) -> bool:
@@ -367,7 +436,7 @@ class StudioPipeline:
             owner = row.owner_user_id
             style = data.get("writer_style") or DEFAULT_WRITER_STYLE
             # 人设（writer）+ 本次风格档 + 输出硬规则，三层各管一件事
-            system = f"{load_skill('writer')}\n\n{load_writer_style(style)}\n\n{skill_prompt}\n\n{DRAFT_RULES}"
+            system = f"{load_skill('writer')}\n\n{writer_style_prompt(db, owner, style)}\n\n{skill_prompt}\n\n{DRAFT_RULES}"
         user = f"选题：{data.get('topic') or '（作者没有写选题，请从素材里提炼）'}\n\n素材：\n{data.get('material') or '（没有额外素材）'}"
         text = await _model(owner, system, user, "studio_draft")
         with SessionLocal() as db:
@@ -457,12 +526,13 @@ class StudioPipeline:
             if base is not None and chat_base(data) != base:
                 raise PipelineError("稿件在任务开始前发生变化，请重新发起改稿。", 409)
             base = chat_base(data)
+            style_prompt = writer_style_prompt(db, owner, style)
         history = "\n".join(
             f"{'作者' if turn.get('role') == 'user' else '你'}：{turn.get('text', '')}"
             for turn in (data.get("chat") or [])[-6:]
         )
         # 改稿也要带风格档：不带的话模型只按人设改，改两轮结构就跑回默认原型
-        system = f"{load_skill('writer')}\n\n{load_writer_style(style)}\n\n{CHAT_RULES}"
+        system = f"{load_skill('writer')}\n\n{style_prompt}\n\n{CHAT_RULES}"
         if preview or target_block_id:
             system += "\n本次只允许 rewrite 改写已有段落，不允许新增、删除或修改标题。"
         if target_block_id:

@@ -13,11 +13,12 @@ export function getToken() {
 }
 
 export class ApiError extends Error {
-  constructor(message, code, requestId, status) {
+  constructor(message, code, requestId, status, detail) {
     super(message)
     this.code = code
     this.requestId = requestId
     this.status = status
+    this.detail = detail
   }
 }
 
@@ -64,6 +65,7 @@ async function request(path, options = {}) {
       code,
       structured ? detail.requestId : undefined,
       response.status,
+      structured ? detail : undefined,
     )
   }
   return meta ? { data: payload, nextCursor } : payload
@@ -102,6 +104,31 @@ export async function fetchBlobUrl(path) {
   if (response.status === 401) notifyUnauthorized(path)
   if (!response.ok) throw new Error(`素材读取失败（HTTP ${response.status}）`)
   return URL.createObjectURL(await response.blob())
+}
+
+/** 同 fetchBlobUrl，但保留原始 Blob（打包成品 ZIP 时要拿到字节，而不是 object URL） */
+export async function fetchBlob(path) {
+  const response = await fetch(`${BASE}${path}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  })
+  if (response.status === 401) notifyUnauthorized(path)
+  if (!response.ok) throw new Error(`素材读取失败（HTTP ${response.status}）`)
+  return response.blob()
+}
+
+/** 把内存里的 Blob 直接触发下载（成品 ZIP 在浏览器本地生成，没有后端 URL） */
+export function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  try {
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
 }
 
 /**

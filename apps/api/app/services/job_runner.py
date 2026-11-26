@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -40,8 +41,70 @@ class JobFailure(RuntimeError):
         self.retryable = retryable
 
 
+class LeaseLost(RuntimeError):
+    """批量任务的执行栅栏已失效：所有者终止或任务被别的执行者接管。"""
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+def _batch_lease_lost(job: models.BackgroundJob) -> bool:
+    """批量任务的栅栏 = 状态仍为 running 且领取时的 started_at 未被替换。
+
+    租约到期本身不在这里判死；只有所有者显式终止（状态变更）或任务被重新
+    领取（started_at 变更）才视为失去租约。这样慢但活着的 worker 不会仅因
+    超过 lease_seconds 就丢弃已经付费的供应商结果。
+    """
+    if not queue.is_batch_image_job(job):
+        return False
+    session = SessionLocal()
+    try:
+        row = session.get(models.BackgroundJob, job.id)
+    finally:
+        session.close()
+    if (
+        row is None
+        or row.status != "running"
+        or row.started_at is None
+        or job.started_at is None
+    ):
+        return True
+    return _as_utc(row.started_at) != _as_utc(job.started_at)
+
+
+def _ensure_batch_lease(job: models.BackgroundJob) -> None:
+    if _batch_lease_lost(job):
+        raise LeaseLost(f"任务 {job.id} 的执行租约已失效")
+
+
+def _assert_batch_lease_for_write(db, job: models.BackgroundJob) -> None:
+    """在同一个事务里用条件 UPDATE 做原子栅栏。
+
+    独立会话的读检查存在检查与写入之间的窗口；这里让数据库在写入前确认
+    「仍是 running 且 started_at 未变」，并发终止因此只能二选一。
+    """
+    if not queue.is_batch_image_job(job):
+        return
+    if job.started_at is None:
+        raise LeaseLost(f"任务 {job.id} 缺少领取时刻")
+    changed = db.execute(
+        update(models.BackgroundJob)
+        .where(
+            models.BackgroundJob.id == job.id,
+            models.BackgroundJob.status == "running",
+            models.BackgroundJob.started_at == job.started_at,
+        )
+        .values(updated_at=_utcnow())
+    ).rowcount
+    if changed != 1:
+        raise LeaseLost(f"任务 {job.id} 的执行租约已失效")
 
 
 def _ext(mime: str) -> str:
@@ -62,11 +125,16 @@ def _current_status(job_id: str) -> str | None:
         session.close()
 
 
-def _write_terminal(db, job_id: str, **values) -> bool:
+def _write_terminal(
+    db, job_id: str, *, fence_started_at: datetime | None = None, **values
+) -> bool:
     """条件写回终态：cancelled 的任务不允许被成功/失败覆盖。
 
     定时任务的触发账本（scheduled_task_runs）也在这里回写——这是 job 写终态的
     唯一入口，回写放在别处就必然有漏网路径，两处状态就会长期不一致。
+
+    fence_started_at 仅批量任务传入：终态写回还要求领取时的 started_at 未变，
+    防止失去租约的旧执行者覆盖新状态。
     """
     # 用列查询而不是 ORM 对象：identity map 里可能还是领取时的旧值。
     meta = db.execute(
@@ -75,12 +143,15 @@ def _write_terminal(db, job_id: str, **values) -> bool:
             models.BackgroundJob.started_at,
         ).where(models.BackgroundJob.id == job_id)
     ).first()
+    predicates = [
+        models.BackgroundJob.id == job_id,
+        models.BackgroundJob.status.notin_(["cancelled", "succeeded", "failed"]),
+    ]
+    if fence_started_at is not None:
+        predicates.append(models.BackgroundJob.started_at == fence_started_at)
     changed = db.execute(
         update(models.BackgroundJob)
-        .where(
-            models.BackgroundJob.id == job_id,
-            models.BackgroundJob.status.notin_(["cancelled", "succeeded", "failed"]),
-        )
+        .where(*predicates)
         .values(**values)
     )
     db.commit()
@@ -115,8 +186,29 @@ def mark_failed(job_id: str, code: str, message: str) -> None:
         db.close()
 
 
+def _start_batch_heartbeat(job_id: str, started_at) -> tuple[threading.Event, threading.Thread]:
+    """批量任务执行期间定期续约租约；任务结束或失去栅栏后自行退出。"""
+    interval = max(1.0, float(get_settings().job_lease_seconds) / 3)
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(interval):
+            try:
+                if not queue.heartbeat_batch_job(job_id, started_at=started_at):
+                    logger.info("任务 %s 心跳发现租约已失效，停止续约", job_id)
+                    return
+            except Exception:  # 数据库短暂锁竞争不应让任务失败
+                logger.warning("任务 %s 心跳写入失败，稍后重试", job_id, exc_info=True)
+
+    thread = threading.Thread(target=beat, name=f"job-heartbeat-{job_id[:8]}", daemon=True)
+    thread.start()
+    return stop, thread
+
+
 def run_job(job_id: str) -> None:
     db = SessionLocal()
+    heartbeat_stop: threading.Event | None = None
+    heartbeat_thread: threading.Thread | None = None
     try:
         # 原子领取（CAS）：并发消费者里只有 rowcount==1 的那个能进入执行体，
         # 避免重复发布 / 重复生图入库。
@@ -138,6 +230,13 @@ def run_job(job_id: str) -> None:
         queue.mark_dispatched_done(job_id)
 
         job = db.get(models.BackgroundJob, job_id)
+        # 领取后、执行前再核对一次栅栏：所有者可能恰好在 CAS 领取与执行之间终止。
+        if _batch_lease_lost(job):
+            logger.warning("任务 %s 领取后租约已失效，未开始执行", job_id)
+            return
+        fence_started_at = job.started_at if queue.is_batch_image_job(job) else None
+        if fence_started_at is not None:
+            heartbeat_stop, heartbeat_thread = _start_batch_heartbeat(job_id, fence_started_at)
         for attempt in range(job.attempt_count, MAX_ATTEMPTS + 1):
             if _current_status(job_id) == "cancelled":
                 # 链成员被取消也要接力：否则同链 queued 成员无人投递，卡到下次重启
@@ -151,9 +250,12 @@ def run_job(job_id: str) -> None:
                 if _current_status(job_id) == "cancelled":
                     queue.chain_next_if_done(payload_of(db, job_id), owner_user_id=job.owner_user_id)
                     return
+                # 供应商已经返回也不落终态、不写结果：所有权可能已被终止。
+                _ensure_batch_lease(job)
                 if _write_terminal(
                     db,
                     job_id,
+                    fence_started_at=fence_started_at,
                     status="succeeded",
                     progress=100,
                     result=result,
@@ -162,8 +264,15 @@ def run_job(job_id: str) -> None:
                     db.refresh(job)
                 queue.chain_next_if_done(payload_of(db, job_id), owner_user_id=job.owner_user_id)
                 return
+            except LeaseLost:
+                logger.warning("任务 %s 租约已失效，丢弃本次执行结果", job_id)
+                return
             except JobFailure as exc:
-                if exc.retryable and attempt < MAX_ATTEMPTS:
+                # Paid provider calls may have succeeded despite a timeout.
+                # Do not automatically replay batch or sticker image requests.
+                payload = job.payload or {}
+                unsafe_replay = bool(payload.get("studioSnapshot", {}).get("batchId") or payload.get("stickerImageId"))
+                if exc.retryable and not unsafe_replay and attempt < MAX_ATTEMPTS:
                     db.execute(
                         update(models.BackgroundJob)
                         .where(models.BackgroundJob.id == job_id)
@@ -174,9 +283,13 @@ def run_job(job_id: str) -> None:
                     if _current_status(job_id) == "cancelled":
                         return
                     continue
+                if _batch_lease_lost(job):
+                    logger.warning("任务 %s 租约已失效，跳过失败终态与关联回写", job_id)
+                    return
                 _write_terminal(
                     db,
                     job_id,
+                    fence_started_at=fence_started_at,
                     status="failed",
                     error_code=exc.code,
                     error_message=exc.message[:1000],
@@ -187,9 +300,13 @@ def run_job(job_id: str) -> None:
                 queue.chain_next_if_done(payload_of(db, job_id), owner_user_id=job.owner_user_id)
                 return
             except Exception as exc:  # 兜底，保证任务不会永远 queued/running
+                if _batch_lease_lost(job):
+                    logger.warning("任务 %s 租约已失效，跳过异常终态与关联回写", job_id)
+                    return
                 _write_terminal(
                     db,
                     job_id,
+                    fence_started_at=fence_started_at,
                     status="failed",
                     error_code="internal_error",
                     error_message=f"{type(exc).__name__}: {exc}"[:1000],
@@ -200,6 +317,16 @@ def run_job(job_id: str) -> None:
                 queue.chain_next_if_done(payload_of(db, job_id), owner_user_id=job.owner_user_id)
                 return
     finally:
+        if heartbeat_stop is not None:
+            heartbeat_stop.set()
+            if heartbeat_thread is not None:
+                heartbeat_thread.join(timeout=2)
+        try:
+            # 批量成员无论成功、失败、取消还是失去租约，都要释放自己那一个执行槽，
+            # 让同批次下一个排队成员开始；否则整批会停在并发上限处无人补投。
+            queue.resume_batch_job(job_id)
+        except Exception:  # 补投失败由恢复扫描兜底，不影响已落定的任务状态
+            logger.warning("任务 %s 落定后补投下一批次成员失败", job_id, exc_info=True)
         db.close()
 
 
@@ -451,7 +578,7 @@ def _load_reference_images(db, job: models.BackgroundJob, payload: dict) -> list
     return references
 
 
-def _builtin_reference(number: str | None, model_code: str | None, room: int) -> tuple[bytes, str, str] | None:
+def _builtin_reference(number: str | None, model_code: str | None, room: int, skip_file: bool = False) -> tuple[bytes, str, str] | None:
     """按内置手绘风格补参考图；该风格不需要参考图时返回 None。
 
     选了风格却读不到参考图时明确失败，不静默降级成无参考图生成。
@@ -473,6 +600,8 @@ def _builtin_reference(number: str | None, model_code: str | None, room: int) ->
         activation = handdraw.resolve_activation(style, model_code)
         if not activation.need_reference:
             return None
+        if skip_file:
+            return b"", "image/webp", ""
         path = handdraw.resolve_reference_file(style)
         if path is None:
             raise JobFailure("reference_missing", f"手绘风格 {style.style_number} 的参考图缺失")
@@ -485,8 +614,35 @@ def _builtin_reference(number: str | None, model_code: str | None, room: int) ->
         session.close()
 
 
+def _verify_frozen_builtin_plan(payload: dict, *, actual: bool) -> None:
+    """复核入队时冻结的手绘参考图计划与执行时重算的结论一致。
+
+    提示词在入队时已承诺「随请求附参考图」或「仅文字风格」；执行期模型能力
+    或策略若漂移，两种生成方式不再可互换——明确失败，绝不静默改写生成方式。
+    """
+    plan = payload.get("builtinReferencePlan")
+    if not isinstance(plan, dict) or not plan:
+        return
+    promised = bool(plan.get("attach"))
+    if promised != actual:
+        raise JobFailure(
+            "builtin_reference_plan_changed",
+            "手绘参考图计划与当前模型能力不一致，请重新预览后再生成",
+        )
+    if promised and str(plan.get("styleNumber") or "") != str(
+        payload.get("builtinReferenceStyleNumber") or ""
+    ):
+        raise JobFailure(
+            "builtin_reference_plan_changed",
+            "手绘参考图计划与实际附加的风格编号不一致，请重新预览后再生成",
+        )
+
+
 def _handle_ai_image(db, job: models.BackgroundJob) -> dict:
     payload = job.payload or {}
+    # 批量任务在真正读取参考图/调用供应商之前再确认一次所有权；失去租约时
+    # 直接退出，避免启动新的付费请求。
+    _ensure_batch_lease(job)
     # 统一负向词/种子管道（地基契约 §7）：这里只读取并透传，不做业务拼装。
     # 下游 generate_images 按供应商能力决定独立字段 / 文本兜底，并写回 merge_meta。
     negative_prompt = payload.get("negativePrompt")
@@ -523,6 +679,9 @@ def _handle_ai_image(db, job: models.BackgroundJob) -> dict:
             candidate = db.get(models.Workspace, payload["workspaceId"])
             if candidate and candidate.owner_user_id == job.owner_user_id:
                 workspace = candidate
+    explicit_references = bool(payload.get("referenceAssetIds")) and not any(
+        payload.get(key) for key in ("stickerSetId", "storyboardShotId", "characterId")
+    )
     payload = _fill_late_anchor_reference(db, payload)
     references = _load_reference_images(db, job, payload)
     provider = image_provider.resolve_image_provider(db, job.owner_user_id, payload.get("modelId"))
@@ -531,24 +690,53 @@ def _handle_ai_image(db, job: models.BackgroundJob) -> dict:
     # 该供应商已被证实不支持 /images/edits 时直接走文生图，不再白烧一发注定失败的请求。
     # 探测结果记在模型 catalog 的 options.supportsEdits 上，图片生成与贴图共用一份。
     # 环境变量供应商没有 catalog 行，provider_supports_edits 返回 None，每次现探。
-    edits_known_unsupported = (
-        bool(references)
-        and image_provider.provider_supports_edits(db, job.owner_user_id, model_id) is False
+    unsupported = image_provider.provider_supports_edits(db, job.owner_user_id, model_id) is False
+    plan = payload.get("builtinReferencePlan")
+    if isinstance(plan, dict) and "modelCode" in plan and (
+        ((provider or {}).get("modelId") or "__env__") != plan.get("modelId")
+        or model_code != plan.get("modelCode")
+    ):
+        raise JobFailure("builtin_reference_plan_changed", "手绘风格绑定的模型已变化，请重新预览")
+    # 新计划记录不附图时的风格编号，以便检测排队期间激活策略变更。
+    check_number = plan.get("styleNumber") if isinstance(plan, dict) and "sha256" in plan else payload.get("builtinReferenceStyleNumber")
+    builtin = _builtin_reference(
+        check_number,
+        model_code,
+        handdraw.MAX_REFERENCES - len(references),
+        skip_file=unsupported or (isinstance(plan, dict) and not plan.get("attach")),
     )
+    if isinstance(plan, dict) and plan.get("textOnlyFallback"):
+        if not unsupported or builtin is None:
+            raise JobFailure("builtin_reference_plan_changed", "手绘风格参考图策略已变化，请重新预览")
+        builtin = None
+    if isinstance(plan, dict) and plan.get("attach") and not unsupported and builtin is not None:
+        if not plan.get("sha256") or hashlib.sha256(builtin[0]).hexdigest() != plan["sha256"]:
+            raise JobFailure("builtin_reference_plan_changed", "手绘参考图已变化，请重新预览后生成")
+    edits_known_unsupported = bool(references or builtin) and unsupported
+    if edits_known_unsupported and (payload.get("strictReferences") or explicit_references):
+        raise JobFailure("edits_unsupported", "当前模型不支持参考图编辑，请移除参考图或更换模型")
     if edits_known_unsupported and payload.get("stickerSetId"):
         anchor_desc = _sticker_anchor_desc(db, payload)
         if anchor_desc:
             prompt = f"{prompt}, consistent with: {anchor_desc}"
     if edits_known_unsupported:
         references = []
-    builtin = _builtin_reference(
-        payload.get("builtinReferenceStyleNumber"),
-        model_code,
-        handdraw.MAX_REFERENCES - len(references),
-    )
-    if builtin is not None:
+    if builtin is not None and not edits_known_unsupported:
         references = [builtin, *references]
+    # 复核入队时冻结的手绘参考图计划：promised = 提示词承诺了随请求附风格图，
+    # actual = 扣掉「模型已知不支持」这一显式降级后实际会发出的图。两者不一致
+    # 说明模型能力或策略在排队期间漂移，提示词与请求将对不上——明确失败。
+    _verify_frozen_builtin_plan(
+        payload,
+        actual=builtin is not None and not edits_known_unsupported,
+    )
     degraded_to_text = edits_known_unsupported
+    # 结果追溯：实际发出的参考图里，内置风格图与用户素材要分开记账。
+    builtin_reference_used = builtin is not None and not edits_known_unsupported
+    sent_user_reference_count = len(references) - (1 if builtin_reference_used else 0)
+    probe_snapshot = image_provider.edits_probe_snapshot(db, provider) if references else None
+    # 最后一道起步栅栏：租约失效就不发起供应商请求。
+    _ensure_batch_lease(job)
     try:
         images = image_provider.generate_images(
             db,
@@ -570,20 +758,29 @@ def _handle_ai_image(db, job: models.BackgroundJob) -> dict:
         # 结果缓存在集合行上）；反推不可用时退回仅风格句。其他错误照常上抛。
         if not (
             references
-            and (
-                exc.code == "edits_unsupported"
-                # 兼容旧路径：网关吞掉状态码只回通用错误时仍按文案兜底识别
-                or (exc.code == "provider_error" and "/images/edits" in exc.message)
-            )
+            and exc.code == "edits_unsupported"
         ):
             raise JobFailure(exc.code, exc.message, exc.code in RETRYABLE_CODES) from exc
         # 记住这家供应商不支持 edits，后续任务直接跳过白烧的一发
-        image_provider.mark_edits_unsupported(db, model_id)
+        image_provider.mark_edits_unsupported(db, probe_snapshot)
+        if payload.get("strictReferences") or explicit_references:
+            raise JobFailure("edits_unsupported", "供应商不支持参考图编辑；请移除参考图或更换模型后重新提交") from exc
+        # 冻结计划承诺过附风格参考图：提示词已写明「随请求附图」，此时降级成
+        # 纯文生图会让提示词与实际请求不一致。明确失败让用户重新预览/换模型。
+        plan = payload.get("builtinReferencePlan")
+        if isinstance(plan, dict) and plan.get("attach"):
+            raise JobFailure(
+                "edits_unsupported",
+                "供应商不支持参考图编辑，手绘风格无法按提示词附上参考图；请更换模型后重新预览并生成",
+            ) from exc
         if payload.get("stickerSetId"):
             anchor_desc = _sticker_anchor_desc(db, payload)
             if anchor_desc:
                 prompt = f"{prompt}, consistent with: {anchor_desc}"
         degraded_to_text = True
+        builtin_reference_used = False
+        sent_user_reference_count = 0
+        _ensure_batch_lease(job)
         images = image_provider.generate_images(
             db,
             job.owner_user_id,
@@ -597,25 +794,47 @@ def _handle_ai_image(db, job: models.BackgroundJob) -> dict:
             merge_meta=merge_meta,
             **({"exact_aspect": True} if payload.get("exactAspect") is True else {}),
         )
+    # 供应商返回后、落盘入库前再核查：所有者可在等待期间终止任务。
+    # 失去租约时丢弃本次返回，不写 Asset、不产生任何终态副作用。
+    _ensure_batch_lease(job)
     asset_ids: list[str] = []
-    for index, (raw, mime) in enumerate(images, start=1):
-        asset = _store_asset(
-            db,
-            user,
-            workspace.id,
-            raw,
-            mime,
-            f"ai-{index}-{uuid.uuid4().hex[:6]}",
-            source_type="generated",
-            prompt=prompt,
-            license_note="AI 生成，发布前请确认平台内容规范与商用授权",
-        )
-        asset_ids.append(asset.id)
-    if not asset_ids:
-        # 供应商路径正常时会抛错而不是返回空列表；这里是最后一道闸：
-        # 没有 asset 就绝不能把图行标成 succeeded（会出现「成功但没图」的格子）。
-        raise JobFailure("empty_provider_response", "图像供应商未返回任何图片")
-    db.commit()
+    stored: list[models.Asset] = []
+    try:
+        for index, (raw, mime) in enumerate(images, start=1):
+            # 每写一张前再核查一次；失去租约时回滚并清理已写入的文件。
+            _ensure_batch_lease(job)
+            asset = _store_asset(
+                db,
+                user,
+                workspace.id,
+                raw,
+                mime,
+                f"ai-{index}-{uuid.uuid4().hex[:6]}",
+                source_type="generated",
+                prompt=prompt,
+                license_note="AI 生成，发布前请确认平台内容规范与商用授权",
+            )
+            stored.append(asset)
+            asset_ids.append(asset.id)
+        if not asset_ids:
+            # 供应商路径正常时会抛错而不是返回空列表；这里是最后一道闸：
+            # 没有 asset 就绝不能把图行标成 succeeded（会出现「成功但没图」的格子）。
+            raise JobFailure("empty_provider_response", "图像供应商未返回任何图片")
+        # 与提交流程同一事务的栅栏：并发终止时资产不会落库。
+        _assert_batch_lease_for_write(db, job)
+        db.commit()
+    except LeaseLost:
+        db.rollback()
+        for asset in stored:
+            try:
+                image_service.storage_path(get_settings().storage_dir, asset.storage_key).unlink(
+                    missing_ok=True
+                )
+            except OSError as exc:
+                logger.warning("清理失去租约任务的素材文件失败 %s：%s", asset.storage_key, exc)
+        raise
+    # 资产生效后、业务回写前再核查：失去租约时不再推进下游业务状态。
+    _ensure_batch_lease(job)
     # 贴图创作：把首张 asset 幂等回写到对应图行，并按集合终态推进集合状态。
     # 按 payload.stickerImageId 定位而不是 job_id——enqueue_chain 在任务开始执行前
     # 不会把 job_id 写回图行，用 job_id 匹配会永远找不到行（真实批量路径踩过的坑）。
@@ -628,6 +847,21 @@ def _handle_ai_image(db, job: models.BackgroundJob) -> dict:
     return {
         "assetIds": asset_ids,
         "count": len(asset_ids),
+        # 追溯快照：最终提示词、实际解析到的模型，以及参考图真实使用情况。
+        "prompt": prompt,
+        "model": {
+            "requested": model_id,
+            "resolved": (provider or {}).get("modelId"),
+            "code": model_code,
+        },
+        "references": {
+            "requestedAssetIds": list(payload.get("referenceAssetIds") or []),
+            "sentUserCount": sent_user_reference_count,
+            "builtinStyleNumber": (
+                payload.get("builtinReferenceStyleNumber") if builtin_reference_used else None
+            ),
+            "droppedForUnsupportedModel": bool(degraded_to_text),
+        },
         # 前端要把结果直接写进正文，这里顺带给出可匿名访问的签名直链
         "assetUrls": [_signed_asset_url(aid) for aid in asset_ids],
         # 参考图被丢弃时如实告知：画风只剩文字描述，不是静默降级
@@ -643,6 +877,7 @@ def _handle_ai_image(db, job: models.BackgroundJob) -> dict:
         "seedIgnored": bool(merge_meta.get("seed_ignored")),
         # 分镜统一风格快照原样带入结果，供历史镜头追溯（不传则 None）。
         "styleSnapshot": payload.get("styleSnapshot"),
+        **({"studioSnapshot": payload["studioSnapshot"]} if payload.get("studioSnapshot") else {}),
     }
 
 
@@ -826,34 +1061,34 @@ def _style_signature_guard(text: str) -> str:
 def _apply_sticker_success(
     db, job: models.BackgroundJob, asset_ids: list[str], image_id: str | None = None
 ) -> None:
-    """生图成功后回写贴图集：图行 → succeeded + asset；全成功则集合 → review。
-
-    定位优先用 payload 里的 stickerImageId（enqueue_chain 路径不回写 job_id），
-    兜底按 job_id 匹配（单发 enqueue 路径）；两者都查不到即任务已被替换，静默跳过。
-    有 failed 行时集合保持 generating，让单张 retry 按钮可用。
-    """
-    image = None
-    if image_id:
-        image = db.get(models.StickerImage, image_id)
-        # 该行已被新一轮重试接管（job_id 指向别的任务）时不再回写
-        if image is not None and image.job_id not in (None, job.id):
-            image = None
-    if image is None:
-        image = db.scalar(
-            select(models.StickerImage).where(models.StickerImage.job_id == job.id)
-        )
+    """仅在任务仍运行且图片仍由该任务持有时原子回写。"""
+    # Lock the job row through a conditional write, serializing against cancel.
+    # A stale in-memory job object must never authorize the business write.
+    owned = db.execute(update(models.BackgroundJob).where(
+        models.BackgroundJob.id == job.id,
+        models.BackgroundJob.status == "running",
+    ).values(status="running").execution_options(synchronize_session=False)).rowcount
+    if owned != 1:
+        return
+    image = db.scalar(select(models.StickerImage).where(
+        models.StickerImage.id == image_id if image_id else models.StickerImage.job_id == job.id
+    ))
     if image is None:
         return
     new_asset_id = asset_ids[0] if asset_ids else image.asset_id
-    db.execute(
+    changed = db.execute(
         update(models.StickerImage)
-        .where(models.StickerImage.id == image.id)
+        .where(models.StickerImage.id == image.id, models.StickerImage.job_id == job.id)
         .values(
             asset_id=new_asset_id,
             status="succeeded",
             error_code=None,
         )
-    )
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if changed != 1:
+        return
+    db.expire(image)
     # done 集合的单张重抽：finalize 不会再跑，新 asset 必须当场补盖 sticker 标记，
     # 否则素材库会把它归到「AI 生成」破坏归档不变量。
     sticker_set = db.get(models.StickerSet, image.set_id)

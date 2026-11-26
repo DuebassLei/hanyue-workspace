@@ -615,8 +615,8 @@ def test_state_lists_writer_styles(client):
     headers = login(client, subject="studio-styles")
     state = client.get("/api/v1/studio/state", headers=headers).json()
     styles = state["writerStyles"]
-    assert [item["value"] for item in styles][0] == "tutorial"
-    assert {"tutorial", "method", "review", "opinion", "sponsor"} <= {item["value"] for item in styles}
+    assert len(styles) >= 5
+    assert all(len(item["value"]) == 32 for item in styles)
     assert all(item["label"] and item["hint"] for item in styles)
 
 
@@ -637,17 +637,19 @@ def test_create_keeps_chosen_writer_style(client):
         json={"topic": "选题", "markdown": MARKDOWN, "titles": False, "writerStyle": "opinion"},
         headers=headers,
     ).json()
-    assert article["writerStyle"] == "opinion"
+    skill = client.get(f"/api/v1/skill-center/skills/{article['writerStyle']}", headers=headers).json()
+    assert skill['skillType'] == 'writing'
 
 
 def test_set_writer_style_endpoint(client):
     headers, article = _client_with_article(client, "studio-style-set")
-    assert article["writerStyle"] == "tutorial"
+    assert len(article["writerStyle"]) == 32
 
     url = f"/api/v1/studio/articles/{article['id']}/writer-style"
     ok = client.post(url, json={"style": "sponsor"}, headers=headers)
     assert ok.status_code == 200, ok.text
-    assert ok.json()["writerStyle"] == "sponsor"
+    assert ok.json()["writerStyle"] != article["writerStyle"]
+    assert len(ok.json()["writerStyle"]) == 32
     # 只换档位，正文一个字都不动
     assert ok.json()["blocks"] == article["blocks"]
 
@@ -669,7 +671,7 @@ def test_draft_route_accepts_empty_body_and_style(client, monkeypatch):
     # 带 style = 换风格重写：风格先落库，再排队
     response = client.post(url, json={"style": "review"}, headers=headers)
     assert response.status_code == 200, response.text
-    assert response.json()["writerStyle"] == "review"
+    assert len(response.json()["writerStyle"]) == 32
     assert len(seen) == 2
 
 

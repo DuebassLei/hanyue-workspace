@@ -77,6 +77,9 @@ const genImageModelId = ref('')
 const genImageModelsLoading = ref(false)
 let genPollTimer = null
 const genImageModelOptions = computed(() => providerOptions(genImageProviders.value))
+const genAspectRatio = ref('3:4')
+const genAspectOptions = computed(() => Object.keys(genImageProviders.value.find((item) => (item.modelId || '') === genImageModelId.value)?.supportedImageSizes || {}).map((value) => ({ label: value, value })))
+const genAspectValid = computed(() => genAspectOptions.value.some((item) => item.value === genAspectRatio.value))
 const genImageModelHint = computed(() => (
   genImageModelOptions.value.length
     ? '这次生成用选中的模型。环境变量供应商会在列表里标成第一项。'
@@ -440,6 +443,7 @@ async function runGenerate() {
       angle: genAngle.value,
       style: genStyle.value,
       modelId: genImageModelId.value || null,
+      aspectRatio: genAspectRatio.value,
       ...(genPromptOverride.value.trim() ? { promptOverride: genPromptOverride.value.trim() } : {}),
     })
     await load()
@@ -665,14 +669,16 @@ onMounted(load)
             aria-label="选择角色参考图的生图模型"
           />
         </label>
+          <label class="field"><span>图片比例</span><n-select v-model:value="genAspectRatio" :options="genAspectOptions" placeholder="请选择模型支持的比例" aria-label="角色参考图比例" /></label>
       </div>
       <p class="field-hint">{{ genImageModelHint }}</p>
+      <p v-if="!genAspectValid" class="field-hint">当前比例未获模型支持，请选择已登记的精确比例；若无选项，请在模型管理配置尺寸。</p>
       <details class="gen-prompt-details">
         <summary>编辑最终提示词（默认按外貌设定自动合成）</summary>
         <n-input v-model:value="genPromptOverride" type="textarea" :rows="3" placeholder="留空 = 用模板合成；填写 = 整体替换" />
       </details>
       <div class="gen-actions">
-        <n-button type="primary" :loading="genBusy" :disabled="genImageModelsLoading || !genImageModelOptions.length" @click="runGenerate">生成一张</n-button>
+        <n-button type="primary" :loading="genBusy" :disabled="genImageModelsLoading || !genImageModelOptions.length || !genAspectValid" @click="runGenerate">生成一张</n-button>
         <span v-if="pendingActive.length" class="field-hint">{{ pendingActive.length }} 张正在生成…</span>
       </div>
       <n-alert v-if="genError" type="error" :bordered="false">{{ genError }}</n-alert>

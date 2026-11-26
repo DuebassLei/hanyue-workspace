@@ -24,6 +24,9 @@ from .modules import (
     handdraw,
     hot_topics,
     image_styles,
+    image_studio_text_layout,
+    image_studio_finished_manifest,
+    image_studio_batch_recovery,
     jobs,
     logs,
     models_module,
@@ -78,12 +81,14 @@ async def lifespan(app: FastAPI):
         recovered = queue.recover_pending()
         if stale or recovered:
             logger.info("API 启动恢复：崩溃遗留 %s 个、未开始 %s 个", stale, recovered)
+    queue.start_batch_recovery()
     from .services import draft_dispatcher
     draft_dispatcher.start()
     _start_scheduler()
     _warmup_originality()
     yield
     draft_dispatcher.stop()
+    queue.stop_batch_recovery()
     scheduler.stop()
 
 
@@ -145,6 +150,9 @@ for module in (
     image_styles,
     assets,
     ai_images,
+    image_studio_text_layout,
+    image_studio_finished_manifest,
+    image_studio_batch_recovery,
     ai_content,
     hot_topics,
     publishing,

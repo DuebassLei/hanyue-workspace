@@ -303,6 +303,9 @@ class CatalogIn(CamelModel):
     display_name: str = ""
     capabilities: list[str] = Field(default_factory=lambda: ["text.generate"])
     supports_streaming: bool = True
+    # 三态：None=未知（未探测）；True/False=用户确认支持/不支持参考图编辑。
+    # 探测自动写入的False会被这里的显式配置覆盖；None 表示回落到自动探测。
+    supports_edits: bool | None = None
 
 
 class CatalogPatch(CamelModel):
@@ -311,6 +314,8 @@ class CatalogPatch(CamelModel):
     display_name: str | None = None
     capabilities: list[str] | None = None
     supports_streaming: bool | None = None
+    # 与 CatalogIn 同口径：None=未知，True/False=显式确认；None 显式传参可重置回自动探测
+    supports_edits: bool | None = None
     enabled: bool | None = None
 
 
@@ -339,6 +344,8 @@ class CatalogOut(CamelModel):
     capabilities: list[str]
     enabled: bool
     supports_streaming: bool
+    # 三态生图编辑能力：None=未知（走自动探测），True/False=用户已确认；文本模型恒为 None
+    supports_edits: bool | None = None
     # 模型选择器需要连接名、状态，以及「是否为当前默认」
     connection_id: str | None = None
     connection_name: str | None = None
@@ -373,23 +380,6 @@ class TextGenerationIn(CamelModel):
     constraints: dict[str, Any] = Field(default_factory=dict)
     content_item_id: str | None = None
     skill_key: str | None = None
-
-
-class ImageGenerationIn(CamelModel):
-    prompt: str = Field(min_length=1)
-    purpose: str = "cover"
-    aspect_ratio: str = "3:4"
-    exact_aspect: bool = False
-    count: int = 1
-    model_id: str | None = None
-    # 参考图（图生图）：最多 4 张已上传素材，走供应商 /images/edits
-    reference_asset_ids: list[str] = Field(default_factory=list, max_length=4)
-    # 内置手绘风格编号（FA-001 或旧三位 001）：需要参考图的风格由任务执行器自动附加
-    builtin_reference_style_number: str | None = None
-    # 负向提示词：供应商支持时独立字段透传，否则由服务端拼进 prompt 并在结果标注
-    negative_prompt: str | None = None
-    # 固定随机种子：仅供应商明确支持时透传，否则不生效（结果里标注）
-    seed: int | None = None
 
 
 class ImageInterrogateIn(CamelModel):
@@ -1102,6 +1092,7 @@ class StickerSetOut(CamelModel):
     anchor_desc: str = ""
     # 本集选定的生图模型；空表示环境变量 / 首个可用连接
     image_model_id: str | None = None
+    image_aspect_ratio: str | None = None
     created_at: datetime
     updated_at: datetime
     images: list[StickerImageOut] = []
@@ -1111,6 +1102,7 @@ class StickerImageModelIn(CamelModel):
     """空串 / 省略表示环境变量供应商（或回退到首个可用连接）。"""
 
     model_id: str | None = Field(default=None, max_length=64)
+    aspect_ratio: str | None = Field(default=None, min_length=1, max_length=32)
 
 
 class StickerStylesOut(CamelModel):
@@ -1204,6 +1196,7 @@ class CharacterImageGenerateIn(CamelModel):
     angle: str = Field(default="front", max_length=16)
     style: str = Field(default="manga", max_length=24)
     model_id: str | None = None
+    aspect_ratio: str | None = Field(default=None, min_length=1, max_length=32)
     # 用户改过的最终提示词；给定时整体替换模板合成结果
     prompt_override: str = Field(default="", max_length=4000)
 
@@ -1326,6 +1319,7 @@ class StoryboardOrderIn(CamelModel):
 
 class StoryboardGenerateIn(CamelModel):
     model_id: str | None = None
+    aspect_ratio: str | None = Field(default=None, min_length=1, max_length=32)
     reference_asset_ids: list[str] = Field(default_factory=list, max_length=4)
 
 
@@ -1973,8 +1967,8 @@ class StudioNewIn(CamelModel):
     topic: str = ""
     material: str = ""
     markdown: str = ""
-    # 写正文用的风格档；不传按实战教程
-    writer_style: str = "tutorial"
+    # 不指定时选择当前可用的默认风格
+    writer_style: str | None = None
     skill_ids: list[str] = Field(default_factory=list, max_length=5)
     # 建好就写正文；给了 markdown 时按导入处理，不再让模型写
     draft: bool = False
@@ -2149,7 +2143,7 @@ class SkillExecutionOut(CamelModel):
 # ---------- 技能中心（独立技能库） ----------
 class AuthorSkillIn(CamelModel):
     name: str = Field(min_length=1, max_length=80)
-    skill_type: Literal["writing", "persona", "knowledge"]
+    skill_type: Literal["writing", "persona", "knowledge", "general", "planning", "editing", "research"]
     description: str = Field(default="", max_length=4000)
     summary: str = Field(default="", max_length=400)
     config: dict[str, Any] = Field(default_factory=dict)

@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Query, Response
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from .. import models
 from ..core import pagination
@@ -17,6 +17,7 @@ from ..core.deps import ApiError, CurrentUser, DbSession, not_found
 from ..core.queue import backend_name
 from ..core.config import get_settings
 from ..core.security import sign_asset_url
+from ..core.rbac import require_permission
 from ..services import scheduled_tasks
 
 settings = get_settings()
@@ -146,6 +147,63 @@ def list_jobs(
     }
 
 
+@router.get("/ai/image-studio/history", dependencies=[require_permission("images.use")])
+def image_studio_history(
+    user: CurrentUser,
+    db: DbSession,
+    response: Response,
+    category: str = Query(default="generation", pattern="^(generation|processing)$"),
+    limit: int = Query(default=50, ge=1, le=100),
+    cursor: str | None = Query(default=None, max_length=1024),
+) -> dict:
+    """Owner-scoped history, including older image processing jobs.
+
+    Categories have independent keyset cursors, avoiding a lossy merge of two
+    tables. Result metadata is looked up by ID rather than a recent-assets page.
+    """
+    model = models.BackgroundJob if category == "generation" else models.ImageJob
+    stmt = select(model).where(model.owner_user_id == user.id)
+    if category == "generation":
+        stmt = stmt.where(model.kind == "image-generation")
+    rows, next_cursor = pagination.paginate(
+        db, stmt, model, sort_column=model.created_at, cursor=cursor, limit=limit,
+    )
+    ids = set()
+    for row in rows:
+        result_ids = (row.result or {}).get("assetIds", []) if category == "generation" else row.output_asset_ids
+        if isinstance(result_ids, list):
+            ids.update(aid for aid in result_ids if isinstance(aid, str) and 0 < len(aid) <= 32)
+    assets = {}
+    if ids:
+        from .assets import _asset_out
+        assets = {asset.id: _asset_out(asset).model_dump(by_alias=True, mode="json")
+                  for asset in db.scalars(select(models.Asset).where(
+                      models.Asset.owner_user_id == user.id, models.Asset.id.in_(ids),
+                  ))}
+    items = []
+    for row in rows:
+        if category == "generation":
+            result_ids = (row.result or {}).get("assetIds", [])
+            item = _out(row)
+            # Do not expose arbitrary result data or provider-supplied URLs.
+            item.pop("result", None)
+            prompt = (row.payload or {}).get("prompt")
+            item["prompt"] = prompt if isinstance(prompt, str) else None
+        else:
+            result_ids = row.output_asset_ids
+            item = {"id": row.id, "type": "image", "kind": "image-processing",
+                    "operation": row.operation, "status": row.status, "progress": row.progress,
+                    "errorCode": row.error_code, "errorMessage": None,
+                    "createdAt": row.created_at.isoformat() if row.created_at else None,
+                    "prompt": None}
+        result_ids = result_ids if isinstance(result_ids, list) else []
+        item["results"] = [{"id": aid, "asset": assets.get(aid)} for aid in result_ids
+                           if isinstance(aid, str) and 0 < len(aid) <= 32]
+        items.append(item)
+    pagination.set_cursor_header(response, next_cursor)
+    return {"items": items, "nextCursor": next_cursor}
+
+
 @router.post("/jobs/{job_id}/cancel")
 def cancel_job(job_id: str, user: CurrentUser, db: DbSession) -> dict:
     job = db.get(models.BackgroundJob, job_id)
@@ -157,6 +215,27 @@ def cancel_job(job_id: str, user: CurrentUser, db: DbSession) -> dict:
     job = db.scalars(select(models.BackgroundJob).where(models.BackgroundJob.id == job_id).with_for_update().execution_options(populate_existing=True)).first()
     if job.status in TERMINAL:
         raise ApiError("invalid_transition", f"任务已处于终态 {job.status}", status_code=409)
+    payload = job.payload or {}
+    if payload.get("stickerImageId"):
+        # A running paid request may still complete; cancelling it would permit
+        # another request and allow a late result to race its replacement.
+        changed = db.execute(update(models.BackgroundJob).where(
+            models.BackgroundJob.id == job.id,
+            models.BackgroundJob.status == "queued",
+        ).values(status="cancelled", completed_at=datetime.now(timezone.utc))
+            .execution_options(synchronize_session=False)).rowcount
+        if changed != 1:
+            db.rollback()
+            raise ApiError("invalid_transition", "贴图任务已开始或状态已变化，无法安全取消；请等待结果或人工核实", status_code=409)
+        db.execute(update(models.StickerImage).where(
+            models.StickerImage.id == payload["stickerImageId"],
+            models.StickerImage.job_id == job.id,
+        ).values(status="failed", error_code="job_cancelled"))
+        db.commit()
+        db.refresh(job)
+        from ..core import queue
+        queue.chain_next_if_done(payload, owner_user_id=user.id)
+        return _out(job)
     job.status = "cancelled"
     job.completed_at = datetime.now(timezone.utc)
     db.commit()

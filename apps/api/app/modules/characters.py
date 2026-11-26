@@ -14,11 +14,10 @@ from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy import select
 
 from .. import models, schemas
-from ..core import queue
 from ..core.deps import ApiError, CurrentUser, DbSession, default_workspace, not_found
 from ..core.security import sign_asset_url
 from ..core.config import get_settings
-from ..services import character_extract, character_images
+from ..services import character_extract, character_images, image_job_submission, studio_media
 
 from ..core.rbac import require_permission
 
@@ -253,6 +252,7 @@ def generate_character_image(
 ):
     """生成一张角度参考图：入队 ai-image（kind=character.image），结果先进候选位。"""
     row = _owned(db, user, character_id)
+    ratio = studio_media.require_model_ratio(db, user.id, payload.model_id, payload.aspect_ratio) if payload.aspect_ratio is not None else None
     angle = payload.angle if payload.angle in schemas.CHARACTER_ANGLES else "any"
     prompt = payload.prompt_override.strip()[:4000] or character_images.build_prompt(
         row.name, row.appearance, angle, payload.style
@@ -261,7 +261,8 @@ def generate_character_image(
     workspace = default_workspace(db, user)
     job_payload = {
         "prompt": prompt,
-        "aspectRatio": "3:4",
+        "aspectRatio": ratio or "3:4",
+        **({"exactAspect": True} if ratio is not None else {}),
         "count": 1,
         "characterId": row.id,
         "characterAngle": angle,
@@ -279,8 +280,8 @@ def generate_character_image(
         "status": "queued", "prompt": prompt, "degraded": False,
     }]
     db.commit()
-    job_id = queue.enqueue(
-        db, owner_user_id=user.id, queue="ai-image", kind="character.image", payload=job_payload,
+    job_id = image_job_submission.submit(
+        db, owner_user_id=user.id, kind="character.image", payload=job_payload,
     )
     pending = [dict(item) for item in row.pending_images]
     for item in pending:

@@ -537,6 +537,7 @@ async function interrogatePrompt(asset) {
       previewAsset.value = { ...previewAsset.value, prompt: res.prompt || '' }
     }
   } catch (e) {
+    if (e?.code === 'asset_prompt_conflict') interrogateResult.value = e.detail?.prompt || ''
     interrogateError.value = e?.message || '反推失败，请检查文本模型是否已配置'
   } finally {
     interrogating.value = false
@@ -973,8 +974,9 @@ onBeforeUnmount(() => {
             <span class="field-label">生成提示词</span>
             <template v-if="interrogateResult">
               <p class="preview-prompt">{{ interrogateResult }}</p>
-              <n-button type="primary" size="small" @click="copyPrompt(previewAsset)">
-                {{ copiedId === previewAsset.id ? '已复制' : '复制提示词' }}
+              <p v-if="interrogateError" class="field-hint" role="alert">{{ interrogateError }}</p>
+              <n-button type="primary" size="small" @click="copyPrompt({ id: 'interrogate', prompt: interrogateResult })">
+                {{ copiedId === 'interrogate' ? '已复制' : '复制提示词' }}
               </n-button>
             </template>
             <template v-else>

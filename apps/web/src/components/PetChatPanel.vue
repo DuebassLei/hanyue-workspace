@@ -30,7 +30,7 @@ const presets = [
   { label: '补例子', text: '补一个具体的例子或数字，别只讲道理。' },
   { label: '收结尾', text: '结尾别喊口号，用一句具体的话收住。' },
 ]
-const typeLabels = { writing: '写作风格', persona: '人物思维', knowledge: '领域知识' }
+const typeLabels = { writing: '写作风格', persona: '人物思维', knowledge: '领域知识', general: '通用技能', planning: '策划', editing: '编辑润色', research: '研究' }
 const actionLabels = {
   create_article: '初稿',
   refine_paragraph: '改稿',

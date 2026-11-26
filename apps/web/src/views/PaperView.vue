@@ -36,7 +36,7 @@ const articles = ref([])
 const article = ref(null)
 const route = useRoute()
 const settings = ref({})
-// 可选写作风格档由后端扫描 styles 目录下发：加一个 md 就多一档，前端不用改
+// 可选写作风格由后端从技能中心下发。
 const writerStyles = ref([])
 const writingSkills = ref([])
 const selectedSkillIds = ref([])
@@ -260,8 +260,7 @@ const readiness = computed(() => {
 })
 
 // ---- 写作风格档 ----
-// 档位只决定结构、篇幅和取舍（教程 / 方法论 / 测评 / 随笔 / 软文），
-// 人设与用词始终来自 writer skill，所以切换风格不会换掉作者本人。
+// 写作风格由技能中心统一维护；可按需叠加其他写作技能。
 const styleOptions = computed(() => writerStyles.value.map((item) => ({ label: item.label, value: item.value })))
 const styleHint = (value) => writerStyles.value.find((item) => item.value === value)?.hint || ''
 const writerStyle = computed(() => article.value?.writerStyle || createForm.writerStyle)
@@ -320,8 +319,9 @@ async function openArticle(id) {
   const previousOriginal = sourceOriginal.value
   const previousDrafts = draftVersion.value
   if (sourceDirty.value && !(await confirm('Markdown 源码尚未保存，确定要切换稿件并放弃修改？'))) return false
+  if (titleDirty.value && !(await confirm('标题尚未保存，切换稿件会丢弃这次修改。仍要切换吗？'))) return false
   if (storageFailed.value && unsavedCount.value && !(await confirm('本地暂存失败，切换稿件可能丢失未保存修改。仍要切换吗？'))) return false
-  if (article.value !== previousArticle || sourceText.value !== previousSource || sourceOriginal.value !== previousOriginal || draftVersion.value !== previousDrafts || switchingLocked.value || disposed) return false
+  if (article.value !== previousArticle || sourceText.value !== previousSource || sourceOriginal.value !== previousOriginal || draftVersion.value !== previousDrafts || titleDirty.value || switchingLocked.value || disposed) return false
   loading.value = true
   error.value = ''
   const requestId = ++articleRequest
@@ -368,12 +368,22 @@ function activateArticle(next) {
   if (next.job) startPolling()
 }
 
+// 标题输入框直接绑 article.title（受控输入），所以要单独记住「服务端已保存的标题」；
+// 否则失焦时拿用户刚改的值和 article.title 比较永远相等，保存永远不会触发。
+const savedTitle = ref('')
+
 function applySnapshot(next) {
   if (!next) return
+  // 轮询/其他动作回来的快照可能早于用户正在输入的标题，别把没保存的标题冲掉
+  const pendingTitle = article.value?.id === next.id && article.value?.title !== savedTitle.value
+    ? article.value.title
+    : null
   // 列表项只保留元信息，正文快照单独保存
   article.value = next
+  savedTitle.value = next.title || ''
+  if (pendingTitle !== null) article.value.title = pendingTitle
   const meta = articles.value.find((item) => item.id === next.id)
-  if (meta) Object.assign(meta, { title: next.title, updatedAt: next.updatedAt })
+  if (meta) Object.assign(meta, { title: article.value.title, updatedAt: next.updatedAt })
 }
 
 async function run(label, work, { poll = true } = {}) {
@@ -543,8 +553,9 @@ const createArticle = async () => {
   const previousOriginal = sourceOriginal.value
   const previousDrafts = draftVersion.value
   if (sourceDirty.value && !(await confirm('Markdown 源码尚未保存，确定要新建稿件并放弃修改？'))) return
+  if (titleDirty.value && !(await confirm('标题尚未保存，新建稿件会丢弃这次修改。仍要继续吗？'))) return
   if (storageFailed.value && unsavedCount.value && !(await confirm('本地暂存失败，新建稿件可能丢失未保存修改。仍要继续吗？'))) return
-  if (article.value !== previousArticle || sourceText.value !== previousSource || sourceOriginal.value !== previousOriginal || draftVersion.value !== previousDrafts) return
+  if (article.value !== previousArticle || sourceText.value !== previousSource || sourceOriginal.value !== previousOriginal || draftVersion.value !== previousDrafts || titleDirty.value) return
   return run('create', async () => {
     const snapshot = await studioApi.create({
       topic: createForm.topic,
@@ -804,10 +815,26 @@ const changeWriterStyle = (value) => {
   return run('style', () => studioApi.setWriterStyle(article.value.id, value), { poll: false })
 }
 
-function changeTitle(value) {
-  const next = String(value || '').trim()
-  if (!article.value || !next || next === article.value.title) return
-  pickTitle(next)
+const titleDirty = computed(() => Boolean(article.value) && article.value.title !== savedTitle.value)
+const titleSaving = computed(() => actionBusy.value === 'title')
+
+// 提交标题：输入框已把值写进 article.title，这里拿「已保存值」做基线比较。
+async function saveTitle() {
+  if (!article.value) return
+  const id = article.value.id
+  const next = String(article.value.title || '').trim()
+  if (!next) {
+    article.value.title = savedTitle.value
+    return
+  }
+  if (next === savedTitle.value) return
+  // 别的动作在跑时不要「悄悄失败」：保留输入，等它结束再存，不能回退用户刚打的字
+  if (editingLocked.value) return
+  await run('title', () => studioApi.pickTitle(id, next), { poll: false })
+  if (article.value?.id !== id) return
+  // run() 内部吞掉异常，用「服务端已保存值」判断成败，失败就回退，别让界面看起来已保存
+  if (savedTitle.value === next) toast('标题已保存', 'success')
+  else article.value.title = savedTitle.value
 }
 
 // ---- 排版 / 素材 / 发布：三个面板只负责交互，快照统一回到这里落 ----
@@ -874,11 +901,16 @@ function closeNav(event) {
 }
 
 // 只在本机暂存失败时才拦关闭：草稿正常写进 localStorage 的话，
-// 刷新页面不丢修改，没必要每次都弹一个浏览器确认框。
-onBeforeRouteLeave(() => !sourceDirty.value || confirm('Markdown 源码尚未保存，确定要离开并放弃修改？'))
+// 刷新页面不丢修改，没必要每次都弹一个浏览器确认框。标题没保存则一定会丢。
+// 用 async 而不是 `a && confirm()` 串联：后者遇到 Promise 会跳过后续判断，也不等确认结果。
+onBeforeRouteLeave(async () => {
+  if (titleDirty.value && !(await confirm('标题尚未保存，确定要离开并放弃修改？'))) return false
+  if (sourceDirty.value && !(await confirm('Markdown 源码尚未保存，确定要离开并放弃修改？'))) return false
+  return true
+})
 
 function onBeforeUnload(event) {
-  if (!sourceDirty.value && (!storageFailed.value || !unsavedCount.value)) return
+  if (!titleDirty.value && !sourceDirty.value && (!storageFailed.value || !unsavedCount.value)) return
   event.preventDefault()
   event.returnValue = ''
 }
@@ -954,6 +986,14 @@ const exportArticle = () =>
     'export',
     async () => {
       if (!canUseSavedDraft()) return null
+      // 存档前先把标题落盘：标题框是本地即时编辑的，不保存就会存进旧标题
+      if (titleDirty.value) {
+        const id = article.value.id
+        const next = String(article.value.title || '').trim()
+        if (next && next !== savedTitle.value) {
+          applySnapshot(await studioApi.pickTitle(id, next))
+        }
+      }
       const result = await studioApi.exportToContent(article.value.id)
       toast(`已存档：${result.title}`, 'success')
       return null
@@ -1122,8 +1162,19 @@ onBeforeUnmount(() => {
                   size="large"
                   placeholder="给文章一个标题"
                   :disabled="sheetMode === 'source'"
-                  @blur="changeTitle(article.title)"
+                  @blur="saveTitle"
+                  @keydown.enter.prevent="saveTitle"
                 />
+                <NButton
+                  v-if="titleDirty"
+                  size="tiny"
+                  type="primary"
+                  class="title-save"
+                  :loading="titleSaving"
+                  :disabled="editingLocked || sheetMode === 'source'"
+                  title="保存标题（失焦或回车也会保存）"
+                  @click="saveTitle"
+                >保存标题</NButton>
                 <div class="view-switch" role="tablist" aria-label="查看方式">
                   <button
                     role="tab"

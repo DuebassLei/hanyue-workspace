@@ -1,17 +1,13 @@
 <template>
   <div class="skill-center">
     <div class="sc-toolbar">
-      <div class="sc-tabs">
-        <button
-          v-for="tab in typeTabs"
-          :key="tab.value"
-          type="button"
-          :class="['sc-tab', { active: activeType === tab.value }]"
-          @click="activeType = tab.value"
-        >
-          {{ tab.label }}<span class="sc-count">{{ countOf(tab.value) }}</span>
-        </button>
-      </div>
+      <label class="sc-filter">
+        <span>类型</span>
+        <select v-model="activeType" aria-label="筛选技能类型">
+          <option value="">全部（{{ skills.length }}）</option>
+          <option v-for="type in skillTypes" :key="type.value" :value="type.value">{{ type.label }}（{{ countOf(type.value) }}）</option>
+        </select>
+      </label>
       <input v-model="keyword" class="sc-search" type="search" placeholder="搜索名称或定位" aria-label="搜索技能" />
       <div class="sc-head-actions">
         <button class="btn" type="button" @click="openImport">导入</button>
@@ -40,6 +36,7 @@
           <div><dt>使用</dt><dd>{{ skill.usageCount }}</dd></div>
         </dl>
         <div class="sc-card-actions">
+          <button class="link" type="button" @click="openDetail(skill)">详情</button>
           <button class="link" type="button" @click="openEdit(skill)">编辑</button>
           <button class="link" type="button" @click="duplicate(skill)">复制</button>
           <button class="link" type="button" @click="exportOne(skill)">导出</button>
@@ -63,9 +60,7 @@
           <label class="field">
             <span>类型</span>
             <select v-model="form.skillType" :disabled="!!form.id">
-              <option value="writing">写作风格</option>
-              <option value="persona">人物思维</option>
-              <option value="knowledge">领域知识</option>
+              <option v-for="type in skillTypes" :key="type.value" :value="type.value">{{ type.label }}</option>
             </select>
           </label>
           <label class="field">
@@ -143,7 +138,7 @@
             </div>
           </template>
 
-          <template v-else>
+          <template v-else-if="form.skillType === 'knowledge'">
             <label class="field">
               <span>知识概览</span>
               <textarea v-model="form.overview" rows="3" />
@@ -168,8 +163,13 @@
             </label>
           </template>
 
+          <label v-if="form.hasInstructions || !['writing', 'persona', 'knowledge'].includes(form.skillType)" class="field">
+            <span>技能正文</span>
+            <textarea v-model="form.instructions" rows="10" placeholder="输入技能说明或 Markdown 正文" />
+          </label>
+
           <!-- 新建时可直接蒸馏：填了资料就先建技能，再蒸馏写入；不填则只新建 -->
-          <template v-if="!form.id">
+          <template v-if="!form.id && ['writing', 'persona', 'knowledge'].includes(form.skillType)">
             <label class="field">
               <span>资料蒸馏（可选，新建时一并提炼）</span>
               <textarea
@@ -237,27 +237,25 @@
       </section>
     </div>
 
-    <!-- 导入 -->
-    <div v-if="importOpen" class="sc-drawer-mask" @click.self="importOpen = false">
-      <section class="sc-drawer" role="dialog" aria-modal="true" aria-label="导入技能">
+    <SkillImportDialog v-if="importOpen" :types="skillTypes" :importing="importing" :error="importError" @close="importOpen = false" @submit="runImport" />
+
+    <div v-if="detailTarget" class="sc-drawer-mask" @click.self="detailTarget = null">
+      <section class="sc-drawer" role="dialog" aria-modal="true" aria-label="技能详情">
         <header class="sc-drawer-head">
-          <h2>导入技能</h2>
-          <button class="close" type="button" aria-label="关闭" @click="importOpen = false">×</button>
+          <h2>技能详情 · {{ detailTarget.name }}</h2>
+          <button class="close" type="button" aria-label="关闭" @click="detailTarget = null">×</button>
         </header>
         <div class="sc-form">
-          <p class="sc-hint">粘贴导出的技能 JSON（单张或整包）。同名技能不会覆盖，会自动改名。</p>
-          <label class="field">
-            <span>技能 JSON</span>
-            <textarea v-model="importText" rows="10" placeholder='{"format":"hanyue.author-skill/v1", ...}' />
-          </label>
-          <p v-if="importError" class="sc-error">{{ importError }}</p>
+          <p class="sc-hint">{{ typeLabel(detailTarget.skillType) }} · {{ sourceLabel(detailTarget.source) }} · v{{ detailTarget.version }}</p>
+          <p>{{ detailTarget.summary || '暂无定位说明' }}</p>
+          <p v-if="detailTarget.description">{{ detailTarget.description }}</p>
+          <template v-if="detailTarget.config?.instructions">
+            <strong>技能正文</strong>
+            <pre class="sc-detail-content">{{ detailTarget.config.instructions }}</pre>
+          </template>
+          <strong>完整技能配置</strong>
+          <pre class="sc-detail-content">{{ JSON.stringify(detailTarget.config || {}, null, 2) }}</pre>
         </div>
-        <footer class="sc-drawer-foot">
-          <button class="btn" type="button" @click="importOpen = false">取消</button>
-          <button class="btn btn-primary" type="button" :disabled="importing" @click="runImport">
-            {{ importing ? '导入中…' : '导入' }}
-          </button>
-        </footer>
       </section>
     </div>
   </div>
@@ -267,15 +265,19 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api, downloadAuthenticated } from '../api/client'
 import { confirm } from '../ui/feedback'
+import SkillImportDialog from './SkillImportDialog.vue'
 
-const TYPE_LABELS = { writing: '写作风格', persona: '人物思维', knowledge: '领域知识' }
-const SOURCE_LABELS = { manual: '手动', distilled: '蒸馏', imported: '导入' }
-const typeTabs = [
-  { value: '', label: '全部' },
+const skillTypes = [
   { value: 'writing', label: '写作风格' },
   { value: 'persona', label: '人物思维' },
   { value: 'knowledge', label: '领域知识' },
+  { value: 'general', label: '通用' },
+  { value: 'planning', label: '规划' },
+  { value: 'editing', label: '编辑' },
+  { value: 'research', label: '研究' },
 ]
+const TYPE_LABELS = Object.fromEntries(skillTypes.map(({ value, label }) => [value, label]))
+const SOURCE_LABELS = { manual: '手动', distilled: '蒸馏', imported: '导入' }
 
 const skills = ref([])
 const loading = ref(true)
@@ -295,8 +297,8 @@ const distilling = ref(false)
 const distillError = ref('')
 const distillResult = ref(null)
 
+const detailTarget = ref(null)
 const importOpen = ref(false)
-const importText = ref('')
 const importError = ref('')
 const importing = ref(false)
 
@@ -325,6 +327,9 @@ function emptyForm() {
     glossary: '',
     cases: '',
     counterexamples: '',
+    instructions: '',
+    hasInstructions: false,
+    originalConfig: {},
   }
 }
 
@@ -379,7 +384,8 @@ function contentCount(skill) {
   const config = skill.config || {}
   if (skill.skillType === 'writing') return (config.styleRules || []).length
   if (skill.skillType === 'persona') return (config.mentalModels || []).length
-  return (config.capabilities || []).length
+  if (skill.skillType === 'knowledge') return (config.capabilities || []).length
+  return config.instructions ? 1 : 0
 }
 
 const filtered = computed(() => {
@@ -424,6 +430,9 @@ function openEdit(skill) {
   form.skillType = skill.skillType
   form.summary = skill.summary || ''
   form.description = skill.description || ''
+  form.originalConfig = { ...config }
+  form.hasInstructions = Object.prototype.hasOwnProperty.call(config, 'instructions')
+  form.instructions = config.instructions || ''
   if (skill.skillType === 'writing') {
     form.tone = config.tone || ''
     form.rules = (config.styleRules || []).join('\n')
@@ -439,7 +448,7 @@ function openEdit(skill) {
     form.boundaries = (config.boundaries || []).join('\n')
     form.expressionStyle = config.expression?.style || ''
     form.expressionTone = config.expression?.tone || ''
-  } else {
+  } else if (skill.skillType === 'knowledge') {
     form.overview = config.overview || ''
     form.capabilities = joinPairs(config.capabilities, ['name', 'cognition', 'application', 'examples'])
     form.glossary = joinPairs(config.glossary, ['term', 'definition'])
@@ -475,13 +484,16 @@ function buildConfig() {
       expression: { style: form.expressionStyle, tone: form.expressionTone },
     }
   }
-  return {
-    overview: form.overview,
-    capabilities: pairsWithList(form.capabilities, ['name', 'cognition', 'application', 'examples']),
-    glossary: pairs(form.glossary, ['term', 'definition']),
-    cases: pairs(form.cases, ['title', 'summary']),
-    counterexamples: lines(form.counterexamples),
+  if (form.skillType === 'knowledge') {
+    return {
+      overview: form.overview,
+      capabilities: pairsWithList(form.capabilities, ['name', 'cognition', 'application', 'examples']),
+      glossary: pairs(form.glossary, ['term', 'definition']),
+      cases: pairs(form.cases, ['title', 'summary']),
+      counterexamples: lines(form.counterexamples),
+    }
   }
+  return {}
 }
 
 async function save() {
@@ -492,7 +504,10 @@ async function save() {
   saving.value = true
   formError.value = ''
   try {
-    const config = buildConfig()
+    const config = { ...form.originalConfig, ...buildConfig() }
+    if (form.hasInstructions || !['writing', 'persona', 'knowledge'].includes(form.skillType)) {
+      config.instructions = form.instructions
+    }
     if (form.id) {
       await api.put(`/skill-center/skills/${form.id}`, {
         name: form.name.trim(),
@@ -512,7 +527,7 @@ async function save() {
       // 新建时填了资料：技能已落库，接着用它的 id 蒸馏；失败只提示，技能本身保留
       const materials = (distillForm.materials || '').trim()
       const urls = lines(distillForm.urls)
-      if (materials || urls.length) {
+      if (['writing', 'persona', 'knowledge'].includes(form.skillType) && (materials || urls.length)) {
         try {
           const run = await api.post(`/skill-center/skills/${created.id}/distill`, {
             materials,
@@ -622,20 +637,20 @@ async function exportAll() {
   }
 }
 
+async function openDetail(skill) {
+  try {
+    detailTarget.value = await api.get(`/skill-center/skills/${skill.id}`)
+  } catch (error) {
+    flash(error.message || '加载技能详情失败', 'error')
+  }
+}
+
 function openImport() {
-  importText.value = ''
   importError.value = ''
   importOpen.value = true
 }
 
-async function runImport() {
-  let payload
-  try {
-    payload = JSON.parse(importText.value)
-  } catch {
-    importError.value = 'JSON 格式不正确'
-    return
-  }
+async function runImport(payload) {
   importing.value = true
   importError.value = ''
   try {
@@ -663,6 +678,9 @@ onMounted(load)
 .btn-primary { border-color: var(--color-accent); background: var(--color-accent); color: var(--color-on-accent); }
 .btn:disabled { opacity: .55; cursor: not-allowed; }
 .sc-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.sc-filter { display: flex; align-items: center; gap: 8px; color: var(--color-text-secondary); font-size: 12px; }
+.sc-filter select { min-height: 34px; padding: 6px 12px; border: 1px solid var(--color-border); border-radius: 10px; background: var(--color-surface); color: var(--color-text-primary); }
+.sc-detail-content { margin: 0; padding: 12px; border-radius: 10px; background: var(--color-surface-muted); color: var(--color-text-primary); white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.7 monospace; }
 .sc-tabs { display: flex; gap: 4px; padding: 3px; border: 1px solid var(--color-border); border-radius: 999px; background: var(--color-surface-muted); }
 .sc-tab { display: flex; align-items: center; gap: 6px; padding: 5px 12px; border: 0; border-radius: 999px; background: transparent; color: var(--color-text-secondary); font-size: 12px; cursor: pointer; }
 .sc-tab.active { background: var(--color-surface); color: var(--color-text-primary); box-shadow: var(--shadow-sm); }

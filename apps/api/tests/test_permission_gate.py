@@ -4,7 +4,7 @@
 
 1. **漏挡**：管理接口仍然对普通用户开放（比如 `/models/connections` 能看别人的 Key）
 2. **误伤**：把跨页面共用的接口也挂上页面权限，导致普通用户在创作页点一下就 403
-   （`/models/catalog` 被模型下拉调用、`/ai/image-generations` 被创作空间调用）
+   （`/models/catalog` 被模型下拉调用）
 
 所以每个断言都在验「某个具体的人能不能做某件具体的事」，而不是接口形状。
 """
@@ -68,8 +68,6 @@ def test_member_cannot_list_model_connections(client):
         ("get", "/models/catalog", None),
         # 全局状态栏
         ("get", "/models/status", None),
-        # 创作空间内嵌配图，与「图片生成」页共用
-        ("post", "/ai/image-generations", {"prompt": "一只猫", "count": 1}),
     ],
 )
 def test_member_keeps_shared_channels(client, method, path, body):
@@ -80,6 +78,32 @@ def test_member_keeps_shared_channels(client, method, path, body):
     """
     headers = _member(client)
     res = getattr(client, method)(f"{PREFIX}{path}", headers=headers, **({"json": body} if body else {}))
+    assert res.status_code != 403, res.text
+
+
+def test_member_without_images_permission_cannot_generate_images(client):
+    """生图统一收口到 images.use：只有 studio.use 的账号不能再调生图接口。
+
+    member 内置角色只有 studio.use；旧实现按 any-of 放行了生图接口，语义与
+    页面路由（images.use）不一致，现按产品决定统一为 images.use。
+    """
+    headers = _member(client, subject="gate-member-image")
+    for method, path, body in (
+        ("post", "/ai/image-generations", {"prompt": "一只猫", "count": 1}),
+        ("post", "/ai/image-studio/generations", {"scene": {"subject": "猫"}}),
+        ("post", "/ai/image-studio/preview", {"subject": "猫"}),
+        ("get", "/ai/image-studio/catalog?kind=pose", None),
+        ("get", "/ai/image-studio/catalog/thumbnail/" + "0" * 64, None),
+    ):
+        res = getattr(client, method)(f"{PREFIX}{path}", headers=headers, **({"json": body} if body else {}))
+        assert res.status_code == 403, (path, res.text)
+        assert res.json()["code"] == "permission_denied"
+
+
+def test_image_editor_keeps_image_endpoints(client):
+    """images.use 是生图的唯一准入：编辑角色（持有 images.use）不应被误伤。"""
+    headers = login(client, subject="gate-editor-image", role="editor")
+    res = client.get(f"{PREFIX}/ai/image-studio/catalog?kind=pose", headers=headers)
     assert res.status_code != 403, res.text
 
 

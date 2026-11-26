@@ -72,6 +72,9 @@ class Settings(BaseSettings):
     # 任务租约：running 超过该秒数仍未推进即视为进程崩溃，启动时回收。
     # 判活看 started_at——长任务须自行周期心跳刷新。
     job_lease_seconds: int = 300
+    # 批量生图同一批次最多同时执行的任务数。其余成员排队，前一个落定后按序补投；
+    # 避免一个 12 页批次同时打满供应商配额和线程池。可用 IMAGE_BATCH_CONCURRENCY 覆盖。
+    image_batch_concurrency: int = 2
     # ── 定时任务（docs/scheduled-tasks.md §8）──────────────────────────
     # 总开关。false 时完全不装载调度器，接口与表照常存在，用于排障。
     scheduler_enabled: bool = True

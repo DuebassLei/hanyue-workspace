@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 
 import httpx
+import yaml
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -25,8 +26,8 @@ from ..core.deps import ApiError, not_found
 from ..core.ssrf import UnsafeUrl, safe_request
 from . import ai_gateway
 
-SKILL_TYPES = ("writing", "persona", "knowledge")
-TYPE_LABELS = {"writing": "写作风格", "persona": "人物思维", "knowledge": "领域知识"}
+SKILL_TYPES = ("writing", "persona", "knowledge", "general", "planning", "editing", "research")
+TYPE_LABELS = {"writing": "写作风格", "persona": "人物思维", "knowledge": "领域知识", "general": "通用", "planning": "策划", "editing": "编辑", "research": "研究"}
 SOURCE_LABELS = {"manual": "手动创建", "distilled": "资料蒸馏", "imported": "导入"}
 MAX_ACTIVE_SKILLS = 5
 MIN_MATERIAL_CHARS = 200
@@ -134,9 +135,16 @@ def normalize_config(skill_type: str, raw) -> dict:
     if not isinstance(raw, dict):
         raise ApiError("invalid_config", "config 必须是对象", 422)
 
+    instructions = raw.get("instructions", "")
+    if not isinstance(instructions, str) or len(instructions) > 200_000:
+        raise ApiError("invalid_config", "指令必须是 200000 字以内的文本", 422)
+    if skill_type in ("general", "planning", "editing", "research"):
+        return {"instructions": instructions}
+
     if skill_type == "writing":
         expression = raw.get("expression") if isinstance(raw.get("expression"), dict) else {}
         return {
+            "instructions": instructions,
             "tone": _text(raw.get("tone"), "语气", _RULE_MAX),
             "styleRules": _text_list(raw.get("styleRules"), "写作规则"),
             "openings": _text_list(raw.get("openings"), "开头偏好"),
@@ -154,6 +162,7 @@ def normalize_config(skill_type: str, raw) -> dict:
     if skill_type == "persona":
         expression = raw.get("expression") if isinstance(raw.get("expression"), dict) else {}
         return {
+            "instructions": instructions,
             "mentalModels": _object_list(
                 raw.get("mentalModels"), "心智模型", ("name", "description", "application")
             ),
@@ -168,6 +177,7 @@ def normalize_config(skill_type: str, raw) -> dict:
         }
 
     return {
+        "instructions": instructions,
         "overview": _text(raw.get("overview"), "知识概览"),
         "capabilities": _object_list(
             raw.get("capabilities"), "能力卡", ("name", "cognition", "application", "examples")
@@ -188,6 +198,8 @@ def compile_skill(skill: models.AuthorSkill) -> str:
     head = f"【{TYPE_LABELS.get(skill.skill_type, '技能')}：{skill.name}】"
     if skill.summary:
         head += f"\n定位：{skill.summary}"
+    if config.get("instructions"):
+        head += "\n" + config["instructions"]
 
     if skill.skill_type == "writing":
         parts = [head]
@@ -490,6 +502,28 @@ def import_skill(db: Session, user_id: str, payload: dict) -> list[models.Author
     """导入单张或整包技能；格式不符明确拒绝，同名自动改名，不覆盖已有技能。"""
     if not isinstance(payload, dict):
         raise ApiError("invalid_import", "导入内容必须是 JSON 对象", 422)
+    if "markdown" in payload:
+        markdown = payload["markdown"]
+        skill_type = payload.get("skillType", "general")
+        if not isinstance(markdown, str) or len(markdown) > 210_000:
+            raise ApiError("invalid_import", "Markdown 必须是 210000 字以内的文本", 422)
+        match = re.match(r"\A﻿?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)", markdown)
+        if not match:
+            raise ApiError("invalid_import", "缺少有效的 YAML frontmatter", 422)
+        try:
+            if len(match.group(1)) > 10_000 or any(isinstance(token, (yaml.AliasToken, yaml.AnchorToken)) for token in yaml.scan(match.group(1))):
+                raise ApiError("invalid_import", "YAML 元数据过大或包含锚点", 422)
+            metadata = yaml.safe_load(match.group(1))
+        except (yaml.YAMLError, RecursionError) as exc:
+            raise ApiError("invalid_import", "YAML frontmatter 无效或嵌套过深", 422) from exc
+        if not isinstance(metadata, dict):
+            raise ApiError("invalid_import", "YAML frontmatter 必须是对象", 422)
+        body = markdown[match.end():]
+        if not body.strip():
+            raise ApiError("invalid_import", "技能正文不能为空", 422)
+        payload = {"format": EXPORT_FORMAT, "name": metadata.get("name"),
+                   "description": metadata.get("description", ""), "skillType": skill_type,
+                   "config": {"instructions": body}}
     if payload.get("format") != EXPORT_FORMAT:
         raise ApiError("invalid_import", f"不支持的技能包格式，需要 {EXPORT_FORMAT}", 422)
 
@@ -701,6 +735,8 @@ async def distill(db: Session, user_id: str, skill_id: str, payload: dict) -> mo
     skill = get_skill(db, user_id, skill_id)
     if not isinstance(payload, dict):
         raise ApiError("invalid_payload", "请求体必须是对象", 422)
+    if skill.skill_type not in _PROMPTS:
+        raise ApiError("unsupported_distillation", "该类型暂不支持资料蒸馏", 422)
     if payload.get("tier") not in (None, "quick", "standard", "deep"):
         raise ApiError("invalid_tier", "蒸馏深度只能是 quick、standard 或 deep", 422)
 

@@ -54,13 +54,18 @@ def test_content_keyset_pagination_walks_full_dataset(client):
 
 def test_jobs_keyset_pagination_header_and_invalid_cursor(client):
     headers = _login(client, "pagination-jobs")
-    for index in range(5):
-        res = client.post(
-            f"{PREFIX}/ai/image-generations",
-            json={"prompt": f"分页配图-{index}", "count": 1},
-            headers=headers,
-        )
-        assert res.status_code == 202, res.text
+    # 旧 /ai/image-generations 已退役；直接经提交边界入队，分页契约不变。
+    from app import models
+    from app.core import queue
+    from app.core.db import SessionLocal
+
+    with SessionLocal() as db:
+        owner = db.query(models.User).filter_by(auth_subject="pagination-jobs").one()
+        for index in range(5):
+            queue.enqueue(
+                db, owner_user_id=owner.id, queue="ai-image", kind="image-generation",
+                payload={"prompt": f"分页配图-{index}", "count": 1},
+            )
 
     seen: list[str] = []
     cursor: str | None = None

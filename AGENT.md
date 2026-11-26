@@ -95,7 +95,7 @@ hanyue-workspace/
 | `content.py`       | `/api/v1/content`              | 稿件版本、平台版本                                               |
 | `ai_content.py`    | `/api/v1/ai`                   | SSE 流式生成、大纲/正文/润色（`GET /ai/hot-topics` 为贴图构思等数据源）  |
 | `hot_topics.py`    | `/api/v1/hot-topics`           | 热点选题：多源采集、事件合并、评分、筛选、一键成稿                               |
-| `ai_images.py`     | `/api/v1/ai/image-generations` | AI 生图任务                                                 |
+| `ai_images.py`     | `/api/v1/ai/image-studio`      | AI 生图工作台（旧 `/ai/image-generations` 已退役为 410）            |
 | `assets.py`        | `/api/v1/assets`               | 素材上传、7 种图像处理、分格                                         |
 | `cards.py`         | `/api/v1/cards`                | 图文卡片生成（8套模板）、PNG/ZIP 导出                                 |
 | `characters.py`    | `/api/v1/characters`           | 角色库：用户级角色卡 CRUD、多参考图、正文抽取草稿（不落库）                        |

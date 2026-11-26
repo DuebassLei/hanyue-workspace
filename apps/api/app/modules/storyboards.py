@@ -9,12 +9,11 @@ from fastapi import APIRouter, Depends, Response
 from sqlalchemy import func, select
 
 from .. import models, schemas
-from ..core import queue
 from ..core.config import get_settings
 from ..core.deps import ApiError, CurrentUser, DbSession, default_workspace, not_found
 from ..core.security import sign_asset_url
 from ..services.image_service import storage_path
-from ..services import handdraw as handdraw_service
+from ..services import handdraw as handdraw_service, image_job_submission, studio_media
 
 from ..core.rbac import require_permission
 
@@ -899,6 +898,7 @@ def reorder_shots(scene_id: str, payload: schemas.StoryboardOrderIn, user: Curre
 
 
 def _queue_generation(db, user, shot, scene, project, stage, payload):
+    ratio = studio_media.require_model_ratio(db, user.id, payload.model_id, payload.aspect_ratio) if payload.aspect_ratio is not None else None
     assets = _resolved_assets(db, project)
     _selected_assets(assets, shot.asset_refs or [])
     present = _present_characters(assets, shot)
@@ -989,12 +989,13 @@ def _queue_generation(db, user, shot, scene, project, stage, payload):
         }
         for item in present
     ]
-    job_id = queue.enqueue(
-        db, owner_user_id=user.id, queue="ai-image", kind="image-generation",
+    job_id = image_job_submission.submit(
+        db, owner_user_id=user.id,
         payload={
-            "prompt": prompt, "purpose": f"storyboard-{stage}", "aspectRatio": "3:4",
+            "prompt": prompt, "purpose": f"storyboard-{stage}", "aspectRatio": ratio or "3:4",
+            **({"exactAspect": True} if ratio is not None else {}),
             "count": 1 if stage == "sketch" else 4, "modelId": payload.model_id,
-            "referenceAssetIds": refs, "storyboardShotId": shot.id,
+            "referenceAssetIds": refs, "strictReferences": True, "storyboardShotId": shot.id,
             "storyboardProjectId": project.id, "workspaceId": project.workspace_id,
             "generationStage": stage, "generationVersion": version,
             "characterSnapshot": character_snapshot,
