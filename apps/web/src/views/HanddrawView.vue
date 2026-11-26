@@ -160,10 +160,6 @@ function pickStyle(item) {
   if (theme.value.trim()) compose(item)
 }
 
-function goPrompts() {
-  router.push({ name: 'prompts' })
-}
-
 function goImages() {
   const style = pendingStyle.value
   if (!style) {
@@ -266,22 +262,13 @@ onBeforeUnmount(() => {
   <div class="page">
     <div class="page-head">
       <div>
-        <h1 class="page-title">提示词库</h1>
+        <h1 class="page-title">手绘风格</h1>
         <p class="page-sub">
           从手绘风格库挑选画风与主题色，自动合成可直接出图的提示词。
         </p>
       </div>
       <n-button secondary @click="goImages">去图片生成</n-button>
     </div>
-
-    <n-space class="prompt-tabs" role="tablist" aria-label="提示词库视图" :size="8">
-      <n-button secondary size="small" role="tab" aria-selected="false" @click="goPrompts">
-        我的提示词
-      </n-button>
-      <n-button type="primary" size="small" role="tab" aria-selected="true" disabled>
-        手绘风格
-      </n-button>
-    </n-space>
 
     <n-alert v-if="error" type="error" :bordered="false">{{ error }}</n-alert>
 

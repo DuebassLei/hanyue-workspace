@@ -27,10 +27,12 @@ export const NAV_GROUPS = [
       // 成稿台是「逐段改」的主入口；兜底导航漏了它，菜单接口失败时用户就找不到入口
       { name: 'paper', label: '成稿台', short: '成稿', permission: 'studio.use' },
       { name: 'originality', label: '原创检测', short: '检测', permission: 'studio.use' },
-      { name: 'prompts', label: '提示词库', short: '提示词', permission: 'prompts.use', aliases: ['handdraw'] },
+      { name: 'prompts', label: '提示词库', short: '提示词', permission: 'prompts.use' },
       { name: 'articles', label: '文章管理', short: '文章', permission: 'studio.use' },
       { name: 'cards', label: '图文卡片', short: '卡片', permission: 'cards.use' },
       { name: 'images', label: '图片生成', short: '图片', permission: 'images.use' },
+      { name: 'image-references', label: '图片资源库', short: '参考素材', permission: 'images.use' },
+      { name: 'handdraw', label: '手绘风格', short: '手绘', permission: 'prompts.use' },
       { name: 'stickers', label: '贴图创作', short: '贴图', permission: 'stickers.use' },
       { name: 'storyboards', label: '漫画分镜', short: '分镜', permission: 'storyboards.use' },
       { name: 'assets', label: '素材图库', short: '图库', permission: 'assets.use' },

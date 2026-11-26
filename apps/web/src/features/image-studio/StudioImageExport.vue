@@ -114,8 +114,8 @@ function download() {
 </script>
 
 <template>
-  <details class="export-panel">
-    <summary>本地文字叠加与导出</summary>
+  <details class="export-panel studio-disclosure">
+    <summary>文字排版与下载</summary>
     <p>裁切及文字在浏览器处理，不修改原图；点击保存排版可跨设备恢复。导出的是处理后的 PNG，不是原图。</p>
     <label>居中裁切<select v-model="crop" aria-label="裁切比例" :disabled="layoutLoading || layoutRevision === null"><option value="original">原图比例</option><option value="square">方形 1:1</option><option value="4:5">竖图 4:5</option></select></label>
     <p v-if="layoutError" role="alert">{{ layoutError }}</p>

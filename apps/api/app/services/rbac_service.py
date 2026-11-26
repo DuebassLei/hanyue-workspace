@@ -91,6 +91,8 @@ MENU_SEED: tuple[MenuSeed, ...] = (
                 "images",
                 (
                     _page("images", "图片生成", "图片", "images", "images.use"),
+                    _page("image-references", "图片资源库", "参考素材", "images", "images.use"),
+                    _page("handdraw", "手绘风格", "手绘", "images", "prompts.use"),
                     _page("stickers", "贴图创作", "贴图", "stickers", "stickers.use"),
                     _page("storyboards", "漫画分镜", "分镜", "storyboards", "storyboards.use"),
                     _page("assets", "素材图库", "图库", "assets", "assets.use"),
@@ -220,6 +222,8 @@ def _seed_menu_node(db, node: MenuSeed, parent: models.Menu | None, sort: int, c
         created.append(menu.id)
     elif node.permission is not None:
         _rename_menu_permission(menu, node.permission)
+        if node.key == "image-references" and menu.label == "图片参考资源库":
+            menu.label = node.label
         if node.key == "users" and menu.label == "用户授权":
             menu.label = node.label
             menu.short_label = node.short

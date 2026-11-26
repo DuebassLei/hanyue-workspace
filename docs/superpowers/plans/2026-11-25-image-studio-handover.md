@@ -122,6 +122,18 @@ python apps/api/import_image_studio_assets.py "<授权参考项目目录>" "<已
 
 仍未在本节覆盖（无法在当前环境验证，不作通过）：旧库就地迁移与回滚演练、进程崩溃后的恢复扫描时延、Redis 多进程、真实供应商链路、素材商用/再分发权属。
 
+## 5.5 独立复审发现的三个缺陷与修复（2026-11-26）
+
+对三处竞态修复与编辑锁守卫做了一次独立只读复审（换一个代理从零读代码，不复用我的结论）。复审确认原修复本身成立（`persistDraft` 代际校验、`applyWorkspaceRoute` 的 finally 只对最新 epoch 解锁、`routeProjectOpening` 不会把 `projectLoading` 卡在 true），但查出三个周边缺陷，均已修复并加测试：
+
+- **加载期间可从弹层改状态**：`StudioHanddrawStyle` 渲染在 `<fieldset :disabled="editingLocked">` 之外，`applyHanddraw` 原先没有锁；项目 A→B 切换的加载窗口里选风格会 `dirty=true`，随后要么向**旧项目 A** 写草稿、要么被 B 的加载静默覆盖。修复：弹层新增 `readOnly` prop（样式按钮/颜色下拉/「使用该风格」禁用，`choose`/`confirm` 函数内再挡一次），工作台绑定 `:read-only="editingLocked"`；`applyHanddraw`/`clearHanddraw` 增加 `editingLocked` 守卫；`persistDraft` 与 `queueDraftSave` 在 `projectLoading` 时跳过；`openProject` 在 `confirmExportDiscard()` 之后复查 `dirty`，若期间被改动则取消切换并恢复地址。
+- **瞬时错误造成死锁**：原先任何异常都置 `draftBlocked=true`，于是自动保存停、手动保存被拒、`dirty` 又禁止切换项目，用户只能刷新丢稿。修复：仅 `409 draft_conflict` 置 `draftBlocked` 并拉取服务器草稿填入 `staleDraft`（现有「复制/丢弃旧草稿」入口可用）；网络/5xx 改为指数退避重试（900ms→30s），手动保存不再被误挡。
+- **`load()` 挂起永久锁编辑**：`fetch` 无超时，`/image-provider/status` 半死会让 `await load()` 永不返回，`initializing` 永远为 true。修复：`load()` 用 15s `AbortController` 上限，超时明确报错并解锁；`loadRecentAssets` 不再阻塞解锁。
+
+测试：`image-studio-project-navigation.test.mjs` 新增 5 条行为用例（加载中不写旧项目草稿、锁定时不能选手绘、瞬时失败可重试且手动保存可用、409 暴露服务器草稿、挂载加载超时解锁），该文件 **25 passed**；`image-studio-dialogs` **7 passed**；`image-studio-preview-interrogation-race` + `image-studio-reference-save` **5 passed**。
+
+诚实说明：新测试的判别性是按"每条断言对应被改的那一行"推定的，没有用"回退修改再跑"实证——`git stash` 被权限策略拒绝，未用破坏性手段绕过。内存不足导致前台全量测试被系统终止，未重跑全量，故不声称全量通过。
+
 ## 6. 本次操作限制
 
 保留工作区中既有未提交改动；未经后续明确授权，不提交、不推送、不部署、不调用付费供应商。遇到权限、授权文件、生产环境或真实供应商测试边界，应停止在该边界并如实记录；不得把 mock、历史版本或尚未执行的检查标为当前通过。

@@ -13,12 +13,17 @@ import { handdrawFinalPrompt } from './handdrawPrompt'
 import { cleanHanddrawQuery, handdrawRouteRequest } from './handdrawRoute'
 import { recentGeneratedAssets } from './assetGallery'
 import { batchHasActiveJobs, batchStatusFromJobs, createBatch } from './batchState'
-import { PROMPT_TYPE_OPTIONS, filterPrompts, promptApply, promptCategories } from './promptLibrary'
+import { filterPrompts, promptApply, promptCategories } from './promptLibrary'
+import StudioPromptPicker from './StudioPromptPicker.vue'
 import { moveReference } from './referenceOrder'
 import { editsUnsupported } from './referencePolicy'
 import { setPageOverride } from './pageOverrides'
 import { buildFinishedZip } from './finishedExport'
 import { createFinishedZip } from './finishedZip'
+import { EyeOutlined, HistoryOutlined, ThunderboltOutlined } from '@vicons/antd'
+import StudioProjectBar from './StudioProjectBar.vue'
+import StudioResultStage from './StudioResultStage.vue'
+import './imageStudio.css'
 
 const route = useRoute()
 const router = useRouter()
@@ -49,6 +54,7 @@ const planTheme = shallowRef('')
 const planAudience = shallowRef('')
 const planCount = shallowRef(3)
 const proposal = shallowRef(null)
+const promptPickerOpen = shallowRef(false)
 const promptLibrary = shallowRef([])
 const promptLibraryError = shallowRef('')
 const promptLibraryLoading = shallowRef(false)
@@ -67,6 +73,21 @@ const recentAssetsError = shallowRef('')
 let recentAssetsRefreshPending = false
 const previewAsset = shallowRef(null)
 const historyPanel = shallowRef(null)
+const historyDisclosure = shallowRef(null)
+const historyActivated = shallowRef(false)
+const stylesActivated = shallowRef(false)
+function openHistory() {
+  const disclosure = historyDisclosure.value
+  if (!disclosure) return
+  disclosure.open = true
+  disclosure.querySelector('summary')?.focus()
+}
+function activateHistory(event) {
+  if (event.currentTarget.open) historyActivated.value = true
+}
+function activateStyles(event) {
+  if (event.currentTarget.open) stylesActivated.value = true
+}
 function onAssetPromptSaved({ assetId, prompt }) {
   if (disposed || initializing.value) return
   recentAssets.value = recentAssets.value.map(asset => asset.id === assetId ? { ...asset, prompt } : asset)
@@ -587,17 +608,29 @@ async function loadPromptLibrary() {
   catch (err) { promptLibraryError.value = `提示词库不可用：${err.message}` }
   finally { promptLibraryLoading.value = false }
 }
-function promptTypeLabel(value) {
-  return PROMPT_TYPE_OPTIONS.find(option => option.value === value)?.label || value
-}
-function onPromptToggle(event) {
-  if (event.target.open) loadPromptLibrary()
+let promptPickerVersion = 0
+let promptPickerProjectId = null
+let promptPickerPage = 0
+function openPromptPicker() {
+  if (editingLocked.value) return
+  promptPickerVersion = version
+  promptPickerProjectId = project.value?.id || null
+  promptPickerPage = activePage.value
+  promptPickerOpen.value = true
+  void loadPromptLibrary()
 }
 function applyPromptItem(item, mode) {
+  if (editingLocked.value || disposed) return
+  if (version !== promptPickerVersion || (project.value?.id || null) !== promptPickerProjectId || activePage.value !== promptPickerPage) {
+    promptPickerOpen.value = false
+    error.value = '当前画面已变化，请重新打开提示词库。'
+    return
+  }
   const applied = promptApply(item, scene, mode)
   if (!applied) return
   scene.subject = applied.subject
   scene.negativePrompt = applied.negativePrompt
+  promptPickerVersion = version
   notice.value = mode === 'append'
     ? '已追加提示词库内容，保存草稿后生效。'
     : '已填入提示词库内容，保存草稿后生效。'
@@ -865,17 +898,176 @@ onBeforeUnmount(() => { disposed = true; handdrawSeq++; referenceInterrogateEpoc
 </script>
 
 <template>
-  <section class="studio">
-    <header class="intro"><span class="eyebrow">IMAGE STUDIO</span><h1>从画面构想到一张图</h1><p>先描述主体，再组合姿势、服装、画风与版式。结构化预设提供文字描述；手绘风格的内置参考图是否使用取决于模型能力。</p></header>
-    <p v-if="error" class="alert" role="alert">{{ error }}</p><p v-if="notice" class="notice" role="status">{{ notice }}</p><p v-if="draftState" class="hint" role="status">{{ draftState }}</p><details v-if="staleDraft"><summary>查看并复制旧草稿</summary><p class="hint">这是基于旧项目版本的草稿；请复制内容后再选择是否丢弃。</p><textarea readonly :value="JSON.stringify(staleDraft, null, 2)" rows="10" aria-label="旧草稿内容"></textarea><div class="buttons"><button type="button" :disabled="busy" @click="discardStaleDraft">丢弃服务器旧草稿</button></div></details>
-    <fieldset :disabled="editingLocked" class="editor"><div class="layout"><aside class="sidebar"><h2>项目</h2><label class="label">项目名称<input v-model="title" maxlength="200"></label><div class="buttons"><button :disabled="busy || !title.trim()" @click="createProject">新建项目</button><button :disabled="busy || !project" @click="saveProject">保存草稿</button></div><label class="label">打开已有项目<select :value="project?.id || ''" :disabled="busy" @change="openProject($event.target.value)"><option value="">选择项目</option><option v-for="item in projects" :key="item.id" :value="item.id">{{ item.title }}</option></select></label><p class="hint">{{ project ? `版本 ${project.revision} · 第 ${activePage + 1} 页` : '可先体验，创建项目后保存。' }}</p><div v-if="project" class="buttons"><button v-for="(_, index) in Math.max(project.pages.length, 1)" :key="index" :disabled="busy || index === activePage" @click="changePage(index)">第 {{ index + 1 }} 页</button><button :disabled="busy || project.pages.length >= 12" @click="addPage">新增页</button><button :disabled="busy || project.pages.length >= 12" @click="copyPage">复制本页</button><button :disabled="busy || activePage === 0" @click="movePage(-1)">上移</button><button :disabled="busy || activePage >= project.pages.length - 1" @click="movePage(1)">下移</button><button :disabled="busy || project.pages.length < 2" @click="deletePage">删除本页</button><button :disabled="busy || dirty || !ratio || !project.pages.length" @click="generateBatch">批量提交全部页</button><button :disabled="busy || dirty" @click="downloadOriginals">下载当前版本原图 ZIP</button><button :disabled="busy || dirty || !project.pages.length" @click="downloadFinished">下载成品 ZIP（含文字排版）</button><p class="hint">「原图 ZIP」是模型返回的原图；「成品 ZIP」按当前版本页序叠加文字排版，两者不会混用。</p><p class="hint">保存项目会创建新版本；旧版本任务仍在历史中，但不会作为当前版本结果展示或导出。</p></div><ul v-if="project && Object.keys(batchStatus).length"><li v-for="(page, index) in project.pages" :key="page.id">第 {{ index + 1 }} 页：{{ batchStatus[page.id]?.status || '等待' }} {{ batchStatus[page.id]?.error || '' }}<span v-if="batchStatus[page.id]?.leaseExpired" class="buttons"><button type="button" :disabled="busy" @click="failBatchJob(index, batchStatus[page.id])">终止过期任务</button></span></li></ul></aside>
-      <main class="canvas"><details><summary>AI 策划（可选）</summary><p class="hint">使用默认文本模型，可能产生费用；生成方案后需确认才会替换项目页面。</p><label class="label">主题<input v-model="planTheme" maxlength="2000"></label><label class="label">目标受众<input v-model="planAudience" maxlength="500"></label><label class="label">页数<input v-model.number="planCount" type="number" min="1" max="12"></label><div class="buttons"><button type="button" :disabled="busy || !planTheme.trim()" @click="createPlan">生成策划方案</button><button type="button" :disabled="busy || !proposal || !project" @click="applyPlan">应用到项目</button></div><div v-if="proposal"><p>实际模型：{{ proposal.modelCode || '未知' }}{{ proposal.fallbackUsed ? '（使用了备用模型）' : '' }}</p><ol><li v-for="(page, index) in proposal.pages" :key="index">{{ page.subject }}</li></ol></div></details><div class="section-head"><div><span class="eyebrow">01 / SCENE</span><h2>画面与视觉语言</h2></div></div><label class="label" for="studio-subject">画面内容</label><textarea id="studio-subject" v-model="scene.subject" maxlength="4000" rows="4" placeholder="例如：窗边读书的猫，午后阳光洒在桌面上"></textarea><details class="prompt-picker" @toggle="onPromptToggle"><summary>从提示词库填入（可选）</summary><p class="hint">需要提示词库权限；可按类型、分类和关键词筛选，替换或追加到当前内容。</p><div class="prompt-filters"><label class="label">关键词<input v-model="promptKeyword" maxlength="60" placeholder="标题、内容或标签"></label><label class="label">类型<select v-model="promptType"><option v-for="option in PROMPT_TYPE_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option></select></label><label class="label">分类<select v-model="promptCategory"><option value="">全部分类</option><option v-for="item in promptCategoryOptions" :key="item" :value="item">{{ item }}</option></select></label></div><p v-if="promptLibraryLoading" class="hint">提示词库加载中…</p><p v-if="promptLibraryError" class="hint">{{ promptLibraryError }}</p><p v-else-if="!promptLibraryLoading && !filteredPrompts.length" class="hint">{{ promptLibrary.length ? '没有匹配的提示词。' : '提示词库为空。' }}</p><ul class="prompt-list"><li v-for="item in filteredPrompts" :key="item.id"><div class="prompt-meta"><strong>{{ item.title }}</strong><span class="hint">{{ item.category }} · {{ promptTypeLabel(item.promptType) }}</span><p class="hint">{{ item.content }}</p></div><div class="buttons"><button type="button" @click="applyPromptItem(item, 'replace')">替换</button><button type="button" :disabled="!scene.subject.trim()" @click="applyPromptItem(item, 'append')">追加</button></div></li></ul></details><div class="handdraw-box"><div><span class="eyebrow">手绘风格（可选）</span><p class="hint">手绘风格与结构化选项由服务端编译。预览会说明是否使用纯文字风格；用户上传的参考图不会被静默丢弃。</p><div v-if="handdraw" class="handdraw-active"><strong>{{ handdraw.styleName || handdraw.styleNumber }}</strong><span class="hint">{{ handdrawBusy ? '正在重新合成…' : handdraw.needReference === true ? '可能使用内置参考图，请预览确认' : handdraw.needReference === false ? '纯文字风格' : '参考图按当前模型能力' }}</span><div class="buttons"><button type="button" @click="handdrawPickerOpen = true">更换风格</button><button type="button" @click="clearHanddraw">移除风格</button><button v-if="handdrawError" type="button" @click="recomposeHanddraw">重试合成</button></div></div><button v-else type="button" @click="handdrawPickerOpen = true">选择手绘风格</button></div></div><p v-if="handdrawError" class="alert" role="alert">{{ handdrawError }}</p><p class="hint">{{ project ? '默认选项在项目页面间共享；本页可沿用、覆盖或不使用。旧页面的独立选项作为本页覆盖保留。' : '未创建项目时，默认选项仅用于当前草稿。' }}</p><StudioSelections server :catalogs="catalogs" :selections="project ? sharedSelections : scene.selections" :overrides="visibleOverrides" @select="select" @override="override" /><label class="label">上传参考图（最多四张）<input type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif" :disabled="scene.references.length >= 4" @change="addReference"></label><p class="hint">参考图按下列顺序发送；模型能力未知时可能失败，不会自动丢弃参考图重试。</p><div v-for="(reference, index) in scene.references" :key="`${reference.assetId}-${index}`" class="settings"><label class="label">第 {{ index + 1 }} 张的作用<select v-model="reference.role"><option value="pose">姿势</option><option value="clothes">服装</option><option value="portrait">人像</option><option value="style">主体画风</option><option value="sceneStyle">场景画风</option><option value="anchor">主体一致性</option><option value="other">辅助参考</option></select></label><div class="buttons"><button type="button" :disabled="index === 0" :aria-label="`上移第 ${index + 1} 张参考图`" @click="reorderReference(index, -1)">上移</button><button type="button" :disabled="index === scene.references.length - 1" :aria-label="`下移第 ${index + 1} 张参考图`" @click="reorderReference(index, 1)">下移</button><button type="button" @click="removeReference(index)">移除参考图</button><button type="button" :disabled="referenceInterrogate.busy" @click="interrogateReference(index)">{{ referenceInterrogate.busy && referenceInterrogate.index === index ? '反推中…' : '反推提示词' }}</button></div><div v-if="referenceInterrogate.index === index && (referenceInterrogate.text || referenceInterrogate.error)"><p v-if="referenceInterrogate.error" class="hint">{{ referenceInterrogate.error }}</p><template v-if="referenceInterrogate.text"><p class="preview">{{ referenceInterrogate.text }}</p><p class="hint">反推不会自动修改素材；保存会替换素材现有提示词。</p><p v-if="referenceInterrogate.notice" role="status">{{ referenceInterrogate.notice }}</p><p v-if="referenceInterrogate.expectedPrompt === undefined" class="hint">无法获取素材原提示词，不能安全保存；请更新服务后重试。</p><div class="buttons"><button type="button" :disabled="referenceInterrogate.saving || referenceInterrogate.expectedPrompt === undefined" @click="saveReferenceInterrogation">{{ referenceInterrogate.saving ? '保存中…' : '保存为素材提示词（替换现有提示词）' }}</button><button type="button" @click="applyReferenceInterrogate('replace')">替换画面内容</button><button type="button" @click="applyReferenceInterrogate('append')">追加到画面内容</button></div></template></div></div>
-      <div class="section-head spacing"><div><span class="eyebrow">02 / GENERATE</span><h2>生成设置</h2></div></div><label class="label">不希望出现的内容<textarea v-model="scene.negativePrompt" maxlength="2000" rows="2" placeholder="例如：模糊、文字水印"></textarea></label><label class="label">随机种子（可选）<input v-model.number="scene.seed" type="number" min="0" max="2147483647" step="1" placeholder="留空为随机"></label><p class="hint">负向词和种子的实际支持方式取决于模型，生成结果会注明实际处理方式。</p><div class="settings"><label class="label">生图模型<select v-model="modelId"><option v-for="item in providers" :key="item.modelId || '__env__'" :value="item.modelId || ''">{{ item.label }}</option></select></label><label class="label">画面比例<select v-model="ratio"><option v-for="item in ratios" :key="item" :value="item">{{ item }}</option></select></label><label class="label">生成数量<select v-model.number="count"><option v-for="value in 4" :key="value" :value="value">{{ value }} 张</option></select></label></div><p class="hint">生成数量对单页提交生效，每张都可能产生费用；批量提交每页生成 1 张。</p><p v-if="!ratios.length" class="hint">当前模型没有登记精确尺寸，请先在模型管理中配置。</p><div class="buttons"><button :disabled="busy || !scene.subject.trim()" @click="showPreview">预览提示词</button><button class="primary" :disabled="busy || !preview || !ratio" @click="generate">提交生成</button></div><p v-if="preview && previewNote" class="notice" role="status">{{ previewNote }}</p><pre v-if="preview" class="preview">{{ preview }}</pre><div v-if="job" class="job" role="status">任务状态：{{ job.status }} <span v-if="job.errorMessage">· {{ job.errorMessage }}</span><p v-if="job.result?.negativePromptMerged">负向词已合并到提示词。</p><p v-if="job.result?.seedIgnored">当前模型未应用随机种子。</p><p v-else-if="job.result?.seedApplied">随机种子已传给模型。</p><div v-for="(url, index) in job.result?.assetUrls || []" :key="url"><img :src="url" alt="生成结果"><StudioImageExport v-if="job.result?.assetIds?.[index]" ref="exportPanels" :key="job.result.assetIds[index]" :asset-id="job.result.assetIds[index]" /></div></div><StudioGallery :assets="recentAssets" :loading="recentAssetsLoading" :error="recentAssetsError" @open="previewAsset = $event" /></main></div></fieldset><StudioAssetPreview v-if="previewAsset" :asset="previewAsset" :read-only="editingLocked" @close="previewAsset = null" @apply="applyInterrogated" @saved="onAssetPromptSaved" /><StudioHanddrawStyle v-if="handdrawPickerOpen" :model-id="modelId" :subject="scene.subject" :read-only="editingLocked" @close="handdrawPickerOpen = false" @select="applyHanddraw" />
-    <StudioLegacyHistory ref="historyPanel" @preview="previewAsset = $event" />
+  <section class="image-studio">
+    <header class="studio-header">
+      <h1>图片生成</h1>
+      <button type="button" class="studio-button" aria-controls="studio-history" @click="openHistory"><HistoryOutlined aria-hidden="true" />任务历史</button>
+    </header>
+
+    <fieldset :disabled="editingLocked" class="studio-editor">
+      <StudioProjectBar
+        v-model:title="title" :project="project" :projects="projects" :active-page="activePage" :dirty="dirty"
+        :can-batch="Boolean(project?.pages.length && !dirty && ratio)"
+        @open="openProject" @create="createProject" @save="saveProject" @page="changePage" @add="addPage"
+        @copy="copyPage" @move="movePage" @remove="deletePage" @batch="generateBatch"
+        @originals="downloadOriginals" @finished="downloadFinished"
+      />
+      <div class="studio-feedback">
+        <p v-if="initializing || projectLoading" class="studio-hint" role="status">{{ projectLoading ? '正在打开项目…' : '正在加载工作台…' }}</p>
+        <p v-if="error" class="studio-alert" role="alert">{{ error }}</p>
+        <p v-if="notice" class="studio-notice" role="status">{{ notice }}</p>
+        <p v-if="draftState" class="studio-hint" role="status">{{ draftState }}</p>
+        <details v-if="staleDraft" class="studio-disclosure">
+          <summary>恢复旧草稿</summary>
+          <div class="studio-disclosure-body">
+            <p class="studio-hint">这份草稿基于旧版本。丢弃前可先复制内容。</p>
+            <textarea class="studio-textarea" readonly :value="JSON.stringify(staleDraft, null, 2)" rows="8" aria-label="旧草稿内容"></textarea>
+            <div class="studio-actions"><button type="button" class="studio-button" @click="discardStaleDraft">丢弃服务器旧草稿</button></div>
+          </div>
+        </details>
+      </div>
+
+      <div class="studio-grid">
+        <section class="studio-composer" aria-labelledby="studio-compose-heading">
+          <div class="studio-stack">
+            <div class="studio-section-head"><h2 id="studio-compose-heading">画面描述</h2></div>
+            <textarea id="studio-subject" v-model="scene.subject" class="studio-textarea studio-subject" aria-labelledby="studio-compose-heading" maxlength="4000" rows="4" placeholder="例如：窗边的书桌，午后阳光穿过窗帘，画面留出右侧空白"></textarea>
+            <div class="studio-settings" aria-label="生成设置">
+              <label class="studio-label">生图模型
+                <select v-model="modelId" :disabled="!providers.length">
+                  <option v-if="!providers.length" value="">暂无可用模型</option>
+                  <option v-for="item in providers" :key="item.modelId || '__env__'" :value="item.modelId || ''">{{ item.label }}</option>
+                </select>
+              </label>
+              <label class="studio-label">画面比例
+                <select v-model="ratio" :disabled="!ratios.length">
+                  <option v-if="!ratios.length" value="">暂无尺寸</option>
+                  <option v-for="item in ratios" :key="item" :value="item">{{ item }}</option>
+                </select>
+              </label>
+              <label class="studio-label">生成数量
+                <select v-model.number="count"><option v-for="value in 4" :key="value" :value="value">{{ value }} 张</option></select>
+              </label>
+            </div>
+            <p v-if="!initializing && !providers.length" class="studio-hint">当前没有可用的生图模型。</p>
+            <p v-else-if="!initializing && !ratios.length" class="studio-hint">当前模型未配置可用尺寸。</p>
+            <div class="studio-actions studio-generate-actions">
+              <button type="button" class="studio-button" :disabled="!scene.subject.trim()" @click="showPreview"><EyeOutlined aria-hidden="true" />预览提示词</button>
+              <button type="button" class="studio-button studio-button-primary" :disabled="!preview || !ratio || Boolean(project && dirty)" @click="generate"><ThunderboltOutlined aria-hidden="true" />{{ project ? '生成本页' : '生成图片' }}</button>
+            </div>
+            <p v-if="project && dirty" class="studio-hint">项目版本尚未保存。</p>
+            <p v-else-if="scene.subject.trim() && !preview && ratio" class="studio-hint">提示词尚未预览。</p>
+            <p v-if="preview && previewNote" class="studio-notice" role="status">{{ previewNote }}</p>
+            <details v-if="preview" class="studio-disclosure" open>
+              <summary>编译后的提示词</summary>
+              <pre class="studio-preview">{{ preview }}</pre>
+            </details>
+          </div>
+
+          <div class="studio-optional">
+            <button type="button" class="studio-button" @click="openPromptPicker">打开提示词库</button>
+
+            <details class="studio-disclosure" @toggle="activateStyles">
+              <summary>风格与构图 <span v-if="handdraw" class="studio-hint">{{ handdraw.styleName || handdraw.styleNumber }}</span></summary>
+              <div class="studio-disclosure-body">
+                <div class="studio-actions">
+                  <button type="button" class="studio-button" @click="handdrawPickerOpen = true">{{ handdraw ? '更换手绘风格' : '选择手绘风格' }}</button>
+                  <button v-if="handdraw" type="button" class="studio-button" @click="clearHanddraw">移除风格</button>
+                  <button v-if="handdraw && handdrawError" type="button" class="studio-button" @click="recomposeHanddraw">重试合成</button>
+                  <span v-if="handdrawBusy" class="studio-hint" role="status">正在重新合成…</span>
+                </div>
+                <p class="studio-hint">{{ project ? '选择仅影响当前页；其他页面不受影响。' : '选择用于当前画面。' }}</p>
+                <StudioSelections v-if="stylesActivated" server :read-only="editingLocked" :catalogs="catalogs" :selections="project ? sharedSelections : scene.selections" :overrides="visibleOverrides" @select="select" @override="override" />
+              </div>
+            </details>
+            <p v-if="handdrawError" class="studio-alert" role="alert">{{ handdrawError }}</p>
+
+            <details class="studio-disclosure">
+              <summary>参考图 <span class="studio-hint">{{ scene.references.length }} / 4</span></summary>
+              <div class="studio-disclosure-body">
+                <label class="studio-label">上传参考图 <input type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif" :disabled="scene.references.length >= 4" @change="addReference"></label>
+                <p class="studio-hint">参考图按顺序发送；如果模型不支持，不会自动丢弃参考图重试。</p>
+                <div v-for="(reference, index) in scene.references" :key="`${reference.assetId}-${index}`" class="studio-reference studio-stack">
+                  <label class="studio-label">第 {{ index + 1 }} 张的作用
+                    <select v-model="reference.role">
+                      <option value="pose">姿势</option><option value="clothes">服装</option><option value="portrait">人像</option><option value="style">主体画风</option><option value="sceneStyle">场景画风</option><option value="anchor">主体一致性</option><option value="other">辅助参考</option>
+                    </select>
+                  </label>
+                  <div class="studio-actions">
+                    <button type="button" class="studio-button" :disabled="index === 0" :aria-label="`上移第 ${index + 1} 张参考图`" @click="reorderReference(index, -1)">上移</button>
+                    <button type="button" class="studio-button" :disabled="index === scene.references.length - 1" :aria-label="`下移第 ${index + 1} 张参考图`" @click="reorderReference(index, 1)">下移</button>
+                    <button type="button" class="studio-button" @click="removeReference(index)">移除参考图</button>
+                    <button type="button" class="studio-button" :disabled="referenceInterrogate.busy" @click="interrogateReference(index)">{{ referenceInterrogate.busy && referenceInterrogate.index === index ? '反推中…' : '反推提示词' }}</button>
+                  </div>
+                  <div v-if="referenceInterrogate.index === index && (referenceInterrogate.text || referenceInterrogate.error)" class="studio-stack">
+                    <p v-if="referenceInterrogate.error" class="studio-alert" role="alert">{{ referenceInterrogate.error }}</p>
+                    <template v-if="referenceInterrogate.text">
+                      <p class="studio-preview">{{ referenceInterrogate.text }}</p>
+                      <p v-if="referenceInterrogate.notice" class="studio-hint" role="status">{{ referenceInterrogate.notice }}</p>
+                      <p v-if="referenceInterrogate.expectedPrompt === undefined" class="studio-hint">无法获取素材原提示词，暂不能保存。</p>
+                      <div class="studio-actions">
+                        <button type="button" class="studio-button" :disabled="referenceInterrogate.saving || referenceInterrogate.expectedPrompt === undefined" @click="saveReferenceInterrogation">{{ referenceInterrogate.saving ? '保存中…' : '保存为素材提示词（替换现有提示词）' }}</button>
+                        <button type="button" class="studio-button" @click="applyReferenceInterrogate('replace')">替换画面内容</button>
+                        <button type="button" class="studio-button" @click="applyReferenceInterrogate('append')">追加到画面内容</button>
+                      </div>
+                    </template>
+                  </div>
+                </div>
+              </div>
+            </details>
+
+            <details class="studio-disclosure">
+              <summary>进阶设置</summary>
+              <div class="studio-disclosure-body">
+                <label class="studio-label">不希望出现的内容<textarea v-model="scene.negativePrompt" class="studio-textarea" maxlength="2000" rows="2" placeholder="例如：模糊、文字水印"></textarea></label>
+                <label class="studio-label">随机种子<input v-model.number="scene.seed" type="number" min="0" max="2147483647" step="1" placeholder="留空为随机"></label>
+                <p class="studio-hint">负向词和种子的支持方式取决于模型。</p>
+              </div>
+            </details>
+            <details class="studio-disclosure">
+              <summary>AI 策划</summary>
+              <div class="studio-disclosure-body">
+                <label class="studio-label">主题<input v-model="planTheme" maxlength="2000"></label>
+                <label class="studio-label">目标受众<input v-model="planAudience" maxlength="500"></label>
+                <label class="studio-label">页数<input v-model.number="planCount" type="number" min="1" max="12"></label>
+                <p class="studio-hint">调用默认文本模型，可能产生费用。</p>
+                <div class="studio-actions"><button type="button" class="studio-button" :disabled="!planTheme.trim()" @click="createPlan">生成策划方案</button><button type="button" class="studio-button" :disabled="!proposal || !project" @click="applyPlan">应用到项目</button></div>
+                <div v-if="proposal"><p class="studio-hint">实际模型：{{ proposal.modelCode || '未知' }}{{ proposal.fallbackUsed ? '（使用了备用模型）' : '' }}</p><ol class="studio-list"><li v-for="(page, index) in proposal.pages" :key="index">{{ page.subject }}</li></ol></div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <div class="studio-output">
+          <StudioResultStage :job="job" :project="project" :active-page="activePage">
+            <div v-for="(url, index) in job?.result?.assetUrls || []" :key="job.result.assetIds?.[index] || index" class="studio-stack">
+              <img class="studio-result-image" :src="url" :alt="`生成结果 ${index + 1}`">
+              <StudioImageExport v-if="job.result.assetIds?.[index]" ref="exportPanels" :key="job.result.assetIds[index]" :asset-id="job.result.assetIds[index]" />
+            </div>
+          </StudioResultStage>
+          <details v-if="project && Object.keys(batchStatus).length" open class="studio-disclosure">
+            <summary>批量生成进度</summary>
+            <ul class="studio-list">
+              <li v-for="(page, index) in project.pages" :key="page.id">
+                第 {{ index + 1 }} 页：{{ batchStatus[page.id]?.status || '等待' }} {{ batchStatus[page.id]?.error || '' }}
+                <button v-if="batchStatus[page.id]?.leaseExpired" type="button" class="studio-button" @click="failBatchJob(index, batchStatus[page.id])">终止过期任务</button>
+              </li>
+            </ul>
+          </details>
+          <details class="studio-disclosure">
+            <summary>最近生成 <span v-if="recentAssets.length" class="studio-hint">{{ recentAssets.length }} 张</span></summary>
+            <StudioGallery :assets="recentAssets" :loading="recentAssetsLoading" :error="recentAssetsError" @open="previewAsset = $event" />
+          </details>
+        </div>
+      </div>
+    </fieldset>
+
+    <details id="studio-history" ref="historyDisclosure" class="studio-disclosure studio-archive" @toggle="activateHistory">
+      <summary><HistoryOutlined aria-hidden="true" />任务历史</summary>
+      <StudioLegacyHistory v-if="historyActivated" ref="historyPanel" @preview="previewAsset = $event" />
+    </details>
+    <StudioPromptPicker v-if="promptPickerOpen" v-model:keyword="promptKeyword" v-model:type="promptType" v-model:category="promptCategory" :items="filteredPrompts" :categories="promptCategoryOptions" :total="promptLibrary.length" :loading="promptLibraryLoading" :error="promptLibraryError" :can-append="Boolean(scene.subject.trim())" :read-only="editingLocked" @close="promptPickerOpen = false" @retry="loadPromptLibrary" @apply="applyPromptItem" />
+    <StudioAssetPreview v-if="previewAsset" :asset="previewAsset" :read-only="editingLocked" @close="previewAsset = null" @apply="applyInterrogated" @saved="onAssetPromptSaved" />
+    <StudioHanddrawStyle v-if="handdrawPickerOpen" :model-id="modelId" :subject="scene.subject" :read-only="editingLocked" @close="handdrawPickerOpen = false" @select="applyHanddraw" />
   </section>
 </template>
-
-<style scoped>
-.editor{border:0;padding:0;margin:0;min-width:0}
-.studio{max-width:1440px;margin:0 auto;padding:32px;color:var(--color-text-primary)}.intro{max-width:760px;margin-bottom:28px}.intro h1{font-family:Georgia,serif;font-size:32px;letter-spacing:-.03em;margin:8px 0}.intro p,.hint{color:var(--color-text-muted)}.eyebrow{font-size:11px;letter-spacing:.16em;color:var(--color-text-muted);font-weight:700}.layout{display:grid;grid-template-columns:250px minmax(0,1fr);gap:24px}.sidebar,.canvas{border:1px solid var(--color-border);border-radius:12px;background:var(--color-surface);padding:22px}.canvas{display:grid;gap:14px;align-content:start}.sidebar h2,.canvas h2{font-size:17px;margin:4px 0 14px}.label{display:grid;gap:6px;font-size:13px;color:var(--color-text-secondary)}input,select,textarea{box-sizing:border-box;width:100%;border:1px solid var(--color-border);border-radius:7px;background:var(--color-surface);color:var(--color-text-primary);padding:10px;font:inherit}textarea{resize:vertical}.sidebar .label{margin:15px 0}.buttons{display:flex;gap:10px;flex-wrap:wrap}.buttons button{border:1px solid var(--color-border);border-radius:7px;background:var(--color-surface);color:var(--color-text-primary);padding:9px 15px;cursor:pointer}.buttons .primary{background:var(--color-accent);color:var(--color-on-accent)}.buttons button:disabled{opacity:.5;cursor:not-allowed}.settings{display:grid;grid-template-columns:2fr 1fr;gap:12px}.spacing{margin-top:14px}.preview{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--color-bg);border:1px solid var(--color-border);padding:16px;border-radius:8px;line-height:1.7}.alert,.notice{padding:12px;border:1px solid var(--color-border);border-radius:8px}.job img{max-width:320px;width:100%;height:auto}.hint{font-size:12px}.prompt-picker{border:1px solid var(--color-border);border-radius:8px;padding:12px}.prompt-picker summary{cursor:pointer;font-size:13px;color:var(--color-text-secondary)}.prompt-filters{display:grid;grid-template-columns:2fr 1fr 1fr;gap:12px;margin-top:10px}.prompt-list{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:8px;max-height:280px;overflow:auto}.prompt-list li{display:grid;gap:8px;border-top:1px solid var(--color-border);padding-top:8px}.prompt-meta p{margin:4px 0 0;overflow-wrap:anywhere}.handdraw-box{border:1px solid var(--color-border);border-radius:8px;padding:12px;display:grid;gap:8px}.handdraw-active{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px}.handdraw-active strong{font-size:14px}@media(max-width:760px){.studio{padding:16px}.layout,.settings,.prompt-filters{grid-template-columns:1fr}}
-</style>

@@ -182,10 +182,6 @@ function resetFilter() {
   activeCategory.value = null
 }
 
-function goHanddraw() {
-  router.push({ name: 'handdraw' })
-}
-
 function openCreate() {
   editingId.value = ''
   form.title = ''
@@ -436,9 +432,6 @@ onBeforeUnmount(() => {
         :aria-selected="activeType === option.value"
         @click="activeType = option.value"
       >{{ option.label }}</n-button>
-      <n-button secondary size="small" role="tab" :aria-selected="false" @click="goHanddraw">
-        手绘风格
-      </n-button>
     </n-space>
 
     <n-alert v-if="error" type="error" :bordered="false">{{ error }}</n-alert>
