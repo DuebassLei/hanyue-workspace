@@ -96,6 +96,7 @@ let draftRevision = 0
 let draftToken = null
 let draftBlocked = false
 let draftGeneration = 0
+let draftRetryDelay = 900
 let projectSaving = false
 const draftState = shallowRef('')
 const staleDraft = shallowRef(null)
@@ -125,14 +126,18 @@ function draftPages() {
   pages[activePage.value] = { ...(pages[activePage.value] || {}), ...currentScene() }
   return pages
 }
-function queueDraftSave() {
+function queueDraftSave(delay = 900) {
   if (draftTimer) clearTimeout(draftTimer)
-  if (!project.value || !dirty.value || draftBlocked || disposed) return
-  draftTimer = setTimeout(() => { draftTimer = null; void persistDraft() }, 900)
+  if (!project.value || !dirty.value || draftBlocked || disposed || projectLoading.value) return
+  draftTimer = setTimeout(() => { draftTimer = null; void persistDraft() }, delay)
 }
 async function persistDraft() {
   if (draftPending) { await draftPending.catch(() => {}); if (dirty.value) queueDraftSave(); return }
-  if (!project.value || !dirty.value || draftBlocked || disposed || busy.value || handdrawBusy.value || handdrawError.value || !title.value.trim()) { if (!draftBlocked && dirty.value && !disposed) queueDraftSave(); return }
+  if (!project.value || !dirty.value || draftBlocked || disposed || projectLoading.value || busy.value || handdrawBusy.value || handdrawError.value || !title.value.trim()) {
+    // 加载中的项目不能落草稿：project 还是旧项目，dirty 会被随后加载重置。
+    if (!draftBlocked && !projectLoading.value && dirty.value && !disposed) queueDraftSave()
+    return
+  }
   const id = project.value.id, revision = project.value.revision, generation = ++draftGeneration
   const payload = JSON.parse(JSON.stringify({ baseRevision: revision, draftRevision, draftToken, title: title.value, pages: draftPages(), sharedSelections: sharedSelections.value }))
   draftState.value = '正在自动保存草稿…'
@@ -141,6 +146,7 @@ async function persistDraft() {
     const result = await draftPending
     if (project.value?.id !== id || generation !== draftGeneration || disposed) return
     draftRevision = result.draftRevision; draftToken = result.draftToken
+    draftRetryDelay = 900
     const current = { title: title.value, pages: draftPages(), sharedSelections: sharedSelections.value }
     const submitted = { title: payload.title, pages: payload.pages, sharedSelections: payload.sharedSelections }
     draftState.value = JSON.stringify(current) === JSON.stringify(submitted)
@@ -149,11 +155,23 @@ async function persistDraft() {
     if (draftState.value.includes('尚待')) queueDraftSave()
   } catch (err) {
     if (project.value?.id !== id || generation !== draftGeneration || disposed) return
-    draftBlocked = true
-    draftState.value = `自动保存停止，当前编辑保留在页面：${err.message}`
+    if (err?.status === 409) {
+      // 只有真正的草稿冲突才暂停：把服务器草稿摆出来，用户复制或丢弃后即可继续。
+      draftBlocked = true
+      draftState.value = `草稿冲突，自动保存已暂停：${err.message}`
+      try {
+        const serverDraft = await api.get(`/ai/image-studio/projects/${id}/draft`)
+        if (project.value?.id === id && !disposed && serverDraft?.draft !== null && serverDraft?.draft !== undefined) staleDraft.value = serverDraft
+      } catch { /* 取不到服务器草稿时至少保留本地编辑与暂停提示 */ }
+      return
+    }
+    // 网络抖动/5xx 不是冲突：保留编辑并用退避重试，不能把用户锁进「不能存、不能切」。
+    draftRetryDelay = Math.min(draftRetryDelay * 2, 30000)
+    draftState.value = `自动保存失败，${Math.round(draftRetryDelay / 1000)} 秒后重试：${err.message}`
+    if (dirty.value && !disposed) queueDraftSave(draftRetryDelay)
   } finally { draftPending = null }
 }
-watch([scene, title, sharedSelections, project, dirty], queueDraftSave, { deep: true, flush: 'post' })
+watch([scene, title, sharedSelections, project, dirty], () => queueDraftSave(), { deep: true, flush: 'post' })
 async function discardStaleDraft() {
   const old = staleDraft.value
   const id = project.value?.id
@@ -166,7 +184,7 @@ async function discardStaleDraft() {
   try {
     await api.post(`/ai/image-studio/projects/${id}/draft/discard`, { baseRevision: revision, draftRevision: old.draftRevision, draftToken: old.draftToken })
     if (!valid()) return
-    staleDraft.value = null; draftRevision = 0; draftToken = null; draftBlocked = false
+    staleDraft.value = null; draftRevision = 0; draftToken = null; draftBlocked = false; draftRetryDelay = 900
     draftState.value = '旧草稿已丢弃；可继续编辑当前版本。'
     if (dirty.value) queueDraftSave()
   } catch (err) { if (valid()) error.value = `未丢弃旧草稿：${err.message}` }
@@ -322,19 +340,29 @@ async function changePage(index) {
   activePage.value = index; applyScene(pages[index]); dirty.value = wasDirty; restorePageJob(true)
   notice.value = wasDirty ? '页面编辑尚未保存。' : ''
 }
-async function refreshProjects() {
-  const result = await api.get('/ai/image-studio/projects')
+async function refreshProjects(options) {
+  const result = await api.get('/ai/image-studio/projects', options)
   if (!disposed) projects.value = result.items
 }
 async function load() {
+  // 后端半死时 fetch 可能永不返回，挂载就一直卡在 initializing；
+  // 用一个明确的上限把控制权交回界面（超时则报错并解锁，允许刷新重试）。
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  const timer = controller ? setTimeout(() => controller.abort(), 15000) : null
+  timer?.unref?.()
+  const options = controller ? { signal: controller.signal } : undefined
   try {
-    const providerStatus = await api.get('/ai/image-provider/status')
+    const providerStatus = await api.get('/ai/image-provider/status', options)
     if (disposed) return
     status.value = providerStatus
     if (!providers.value.some(item => (item.modelId || '') === modelId.value)) modelId.value = providers.value[0]?.modelId || ''
-    await refreshProjects()
-  } catch (err) { if (!disposed) error.value = err.message }
-  if (!disposed) await loadRecentAssets()
+    await refreshProjects(options)
+  } catch (err) {
+    if (!disposed) error.value = controller?.signal.aborted
+      ? '加载模型与项目超时，已解除编辑锁定；请刷新后重试。'
+      : err.message
+  } finally { if (timer) clearTimeout(timer) }
+  if (!disposed) void loadRecentAssets()
 }
 async function applyHanddrawQuery() {
   const request = handdrawRouteRequest(route.query, scene.subject)
@@ -452,7 +480,7 @@ async function applyWorkspaceRoute() {
       }
       if (disposed || epoch !== routeApplyEpoch || route.query.project !== id || project.value?.id !== id) return
     } else if (!id && project.value) {
-      resetBatch(); draftGeneration++; draftRevision = 0; draftToken = null; draftBlocked = false; staleDraft.value = null; draftState.value = ''
+      resetBatch(); draftGeneration++; draftRetryDelay = 900; draftRevision = 0; draftToken = null; draftBlocked = false; staleDraft.value = null; draftState.value = ''
       project.value = null; sharedSelections.value = {}; activePage.value = 0; title.value = '新建生图项目'; applyScene({}); dirty.value = false
       if (pollTimer) clearTimeout(pollTimer)
       pollTimer = null; pollEpoch++; job.value = null
@@ -478,8 +506,17 @@ async function openProject(id, isCurrent = () => true) {
     if (!valid()) return
     const draft = await api.get(`/ai/image-studio/projects/${id}/draft`)
     if (!valid() || !await confirmExportDiscard() || !valid()) return
+    // 确认框/加载期间若出现新的编辑（例如从弹层选了手绘风格），不能静默丢弃：
+    // 留在当前项目并恢复地址，让用户先保存。
+    if (dirty.value) {
+      error.value = '项目加载期间内容已被修改，已取消切换；请先保存。'
+      if (route.query.project !== project.value?.id) {
+        try { await syncProjectQuery(project.value?.id) } catch (err) { error.value += `；项目地址恢复失败：${err.message}` }
+      }
+      return
+    }
     const conflict = Boolean(draft.stale || (draft.draftRevision && draft.baseRevision !== loaded.revision))
-    resetBatch(); draftGeneration++; draftRevision = draft.draftRevision || 0; draftToken = draft.draftToken || null; draftBlocked = conflict; staleDraft.value = conflict ? draft : null
+    resetBatch(); draftGeneration++; draftRetryDelay = 900; draftRevision = draft.draftRevision || 0; draftToken = draft.draftToken || null; draftBlocked = conflict; staleDraft.value = conflict ? draft : null
     const restored = draft.draft !== null && !conflict && draft.draftRevision
     project.value = restored ? { ...loaded, pages: draft.pages } : loaded
     sharedSelections.value = { ...((restored ? draft.sharedSelections : loaded.sharedSelections) || {}) }
@@ -605,6 +642,9 @@ function markHanddrawChanged() {
   version++; preview.value = ''; dirty.value = true; queueDraftSave()
 }
 function applyHanddraw(payload) {
+  // 弹层在 fieldset 之外，加载/提交期间必须在这里再挡一次：
+  // 否则会把脏编辑写进旧项目草稿，或被随后加载的新项目静默覆盖。
+  if (editingLocked.value) { error.value = '项目正在加载或提交，暂不能更换手绘风格。'; return }
   if (payload.modelId !== (modelId.value || '__env__')) return
   handdrawSeq++
   handdrawBusy.value = false
@@ -615,6 +655,7 @@ function applyHanddraw(payload) {
   notice.value = '已选择手绘风格；最终提示词由服务端编译。'
 }
 function clearHanddraw() {
+  if (editingLocked.value) return
   handdrawSeq++
   handdraw.value = null; handdrawBusy.value = false; handdrawError.value = ''
   markHanddrawChanged()
@@ -829,7 +870,7 @@ onBeforeUnmount(() => { disposed = true; handdrawSeq++; referenceInterrogateEpoc
     <p v-if="error" class="alert" role="alert">{{ error }}</p><p v-if="notice" class="notice" role="status">{{ notice }}</p><p v-if="draftState" class="hint" role="status">{{ draftState }}</p><details v-if="staleDraft"><summary>查看并复制旧草稿</summary><p class="hint">这是基于旧项目版本的草稿；请复制内容后再选择是否丢弃。</p><textarea readonly :value="JSON.stringify(staleDraft, null, 2)" rows="10" aria-label="旧草稿内容"></textarea><div class="buttons"><button type="button" :disabled="busy" @click="discardStaleDraft">丢弃服务器旧草稿</button></div></details>
     <fieldset :disabled="editingLocked" class="editor"><div class="layout"><aside class="sidebar"><h2>项目</h2><label class="label">项目名称<input v-model="title" maxlength="200"></label><div class="buttons"><button :disabled="busy || !title.trim()" @click="createProject">新建项目</button><button :disabled="busy || !project" @click="saveProject">保存草稿</button></div><label class="label">打开已有项目<select :value="project?.id || ''" :disabled="busy" @change="openProject($event.target.value)"><option value="">选择项目</option><option v-for="item in projects" :key="item.id" :value="item.id">{{ item.title }}</option></select></label><p class="hint">{{ project ? `版本 ${project.revision} · 第 ${activePage + 1} 页` : '可先体验，创建项目后保存。' }}</p><div v-if="project" class="buttons"><button v-for="(_, index) in Math.max(project.pages.length, 1)" :key="index" :disabled="busy || index === activePage" @click="changePage(index)">第 {{ index + 1 }} 页</button><button :disabled="busy || project.pages.length >= 12" @click="addPage">新增页</button><button :disabled="busy || project.pages.length >= 12" @click="copyPage">复制本页</button><button :disabled="busy || activePage === 0" @click="movePage(-1)">上移</button><button :disabled="busy || activePage >= project.pages.length - 1" @click="movePage(1)">下移</button><button :disabled="busy || project.pages.length < 2" @click="deletePage">删除本页</button><button :disabled="busy || dirty || !ratio || !project.pages.length" @click="generateBatch">批量提交全部页</button><button :disabled="busy || dirty" @click="downloadOriginals">下载当前版本原图 ZIP</button><button :disabled="busy || dirty || !project.pages.length" @click="downloadFinished">下载成品 ZIP（含文字排版）</button><p class="hint">「原图 ZIP」是模型返回的原图；「成品 ZIP」按当前版本页序叠加文字排版，两者不会混用。</p><p class="hint">保存项目会创建新版本；旧版本任务仍在历史中，但不会作为当前版本结果展示或导出。</p></div><ul v-if="project && Object.keys(batchStatus).length"><li v-for="(page, index) in project.pages" :key="page.id">第 {{ index + 1 }} 页：{{ batchStatus[page.id]?.status || '等待' }} {{ batchStatus[page.id]?.error || '' }}<span v-if="batchStatus[page.id]?.leaseExpired" class="buttons"><button type="button" :disabled="busy" @click="failBatchJob(index, batchStatus[page.id])">终止过期任务</button></span></li></ul></aside>
       <main class="canvas"><details><summary>AI 策划（可选）</summary><p class="hint">使用默认文本模型，可能产生费用；生成方案后需确认才会替换项目页面。</p><label class="label">主题<input v-model="planTheme" maxlength="2000"></label><label class="label">目标受众<input v-model="planAudience" maxlength="500"></label><label class="label">页数<input v-model.number="planCount" type="number" min="1" max="12"></label><div class="buttons"><button type="button" :disabled="busy || !planTheme.trim()" @click="createPlan">生成策划方案</button><button type="button" :disabled="busy || !proposal || !project" @click="applyPlan">应用到项目</button></div><div v-if="proposal"><p>实际模型：{{ proposal.modelCode || '未知' }}{{ proposal.fallbackUsed ? '（使用了备用模型）' : '' }}</p><ol><li v-for="(page, index) in proposal.pages" :key="index">{{ page.subject }}</li></ol></div></details><div class="section-head"><div><span class="eyebrow">01 / SCENE</span><h2>画面与视觉语言</h2></div></div><label class="label" for="studio-subject">画面内容</label><textarea id="studio-subject" v-model="scene.subject" maxlength="4000" rows="4" placeholder="例如：窗边读书的猫，午后阳光洒在桌面上"></textarea><details class="prompt-picker" @toggle="onPromptToggle"><summary>从提示词库填入（可选）</summary><p class="hint">需要提示词库权限；可按类型、分类和关键词筛选，替换或追加到当前内容。</p><div class="prompt-filters"><label class="label">关键词<input v-model="promptKeyword" maxlength="60" placeholder="标题、内容或标签"></label><label class="label">类型<select v-model="promptType"><option v-for="option in PROMPT_TYPE_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option></select></label><label class="label">分类<select v-model="promptCategory"><option value="">全部分类</option><option v-for="item in promptCategoryOptions" :key="item" :value="item">{{ item }}</option></select></label></div><p v-if="promptLibraryLoading" class="hint">提示词库加载中…</p><p v-if="promptLibraryError" class="hint">{{ promptLibraryError }}</p><p v-else-if="!promptLibraryLoading && !filteredPrompts.length" class="hint">{{ promptLibrary.length ? '没有匹配的提示词。' : '提示词库为空。' }}</p><ul class="prompt-list"><li v-for="item in filteredPrompts" :key="item.id"><div class="prompt-meta"><strong>{{ item.title }}</strong><span class="hint">{{ item.category }} · {{ promptTypeLabel(item.promptType) }}</span><p class="hint">{{ item.content }}</p></div><div class="buttons"><button type="button" @click="applyPromptItem(item, 'replace')">替换</button><button type="button" :disabled="!scene.subject.trim()" @click="applyPromptItem(item, 'append')">追加</button></div></li></ul></details><div class="handdraw-box"><div><span class="eyebrow">手绘风格（可选）</span><p class="hint">手绘风格与结构化选项由服务端编译。预览会说明是否使用纯文字风格；用户上传的参考图不会被静默丢弃。</p><div v-if="handdraw" class="handdraw-active"><strong>{{ handdraw.styleName || handdraw.styleNumber }}</strong><span class="hint">{{ handdrawBusy ? '正在重新合成…' : handdraw.needReference === true ? '可能使用内置参考图，请预览确认' : handdraw.needReference === false ? '纯文字风格' : '参考图按当前模型能力' }}</span><div class="buttons"><button type="button" @click="handdrawPickerOpen = true">更换风格</button><button type="button" @click="clearHanddraw">移除风格</button><button v-if="handdrawError" type="button" @click="recomposeHanddraw">重试合成</button></div></div><button v-else type="button" @click="handdrawPickerOpen = true">选择手绘风格</button></div></div><p v-if="handdrawError" class="alert" role="alert">{{ handdrawError }}</p><p class="hint">{{ project ? '默认选项在项目页面间共享；本页可沿用、覆盖或不使用。旧页面的独立选项作为本页覆盖保留。' : '未创建项目时，默认选项仅用于当前草稿。' }}</p><StudioSelections server :catalogs="catalogs" :selections="project ? sharedSelections : scene.selections" :overrides="visibleOverrides" @select="select" @override="override" /><label class="label">上传参考图（最多四张）<input type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif" :disabled="scene.references.length >= 4" @change="addReference"></label><p class="hint">参考图按下列顺序发送；模型能力未知时可能失败，不会自动丢弃参考图重试。</p><div v-for="(reference, index) in scene.references" :key="`${reference.assetId}-${index}`" class="settings"><label class="label">第 {{ index + 1 }} 张的作用<select v-model="reference.role"><option value="pose">姿势</option><option value="clothes">服装</option><option value="portrait">人像</option><option value="style">主体画风</option><option value="sceneStyle">场景画风</option><option value="anchor">主体一致性</option><option value="other">辅助参考</option></select></label><div class="buttons"><button type="button" :disabled="index === 0" :aria-label="`上移第 ${index + 1} 张参考图`" @click="reorderReference(index, -1)">上移</button><button type="button" :disabled="index === scene.references.length - 1" :aria-label="`下移第 ${index + 1} 张参考图`" @click="reorderReference(index, 1)">下移</button><button type="button" @click="removeReference(index)">移除参考图</button><button type="button" :disabled="referenceInterrogate.busy" @click="interrogateReference(index)">{{ referenceInterrogate.busy && referenceInterrogate.index === index ? '反推中…' : '反推提示词' }}</button></div><div v-if="referenceInterrogate.index === index && (referenceInterrogate.text || referenceInterrogate.error)"><p v-if="referenceInterrogate.error" class="hint">{{ referenceInterrogate.error }}</p><template v-if="referenceInterrogate.text"><p class="preview">{{ referenceInterrogate.text }}</p><p class="hint">反推不会自动修改素材；保存会替换素材现有提示词。</p><p v-if="referenceInterrogate.notice" role="status">{{ referenceInterrogate.notice }}</p><p v-if="referenceInterrogate.expectedPrompt === undefined" class="hint">无法获取素材原提示词，不能安全保存；请更新服务后重试。</p><div class="buttons"><button type="button" :disabled="referenceInterrogate.saving || referenceInterrogate.expectedPrompt === undefined" @click="saveReferenceInterrogation">{{ referenceInterrogate.saving ? '保存中…' : '保存为素材提示词（替换现有提示词）' }}</button><button type="button" @click="applyReferenceInterrogate('replace')">替换画面内容</button><button type="button" @click="applyReferenceInterrogate('append')">追加到画面内容</button></div></template></div></div>
-      <div class="section-head spacing"><div><span class="eyebrow">02 / GENERATE</span><h2>生成设置</h2></div></div><label class="label">不希望出现的内容<textarea v-model="scene.negativePrompt" maxlength="2000" rows="2" placeholder="例如：模糊、文字水印"></textarea></label><label class="label">随机种子（可选）<input v-model.number="scene.seed" type="number" min="0" max="2147483647" step="1" placeholder="留空为随机"></label><p class="hint">负向词和种子的实际支持方式取决于模型，生成结果会注明实际处理方式。</p><div class="settings"><label class="label">生图模型<select v-model="modelId"><option v-for="item in providers" :key="item.modelId || '__env__'" :value="item.modelId || ''">{{ item.label }}</option></select></label><label class="label">画面比例<select v-model="ratio"><option v-for="item in ratios" :key="item" :value="item">{{ item }}</option></select></label><label class="label">生成数量<select v-model.number="count"><option v-for="value in 4" :key="value" :value="value">{{ value }} 张</option></select></label></div><p class="hint">生成数量对单页提交生效，每张都可能产生费用；批量提交每页生成 1 张。</p><p v-if="!ratios.length" class="hint">当前模型没有登记精确尺寸，请先在模型管理中配置。</p><div class="buttons"><button :disabled="busy || !scene.subject.trim()" @click="showPreview">预览提示词</button><button class="primary" :disabled="busy || !preview || !ratio" @click="generate">提交生成</button></div><p v-if="preview && previewNote" class="notice" role="status">{{ previewNote }}</p><pre v-if="preview" class="preview">{{ preview }}</pre><div v-if="job" class="job" role="status">任务状态：{{ job.status }} <span v-if="job.errorMessage">· {{ job.errorMessage }}</span><p v-if="job.result?.negativePromptMerged">负向词已合并到提示词。</p><p v-if="job.result?.seedIgnored">当前模型未应用随机种子。</p><p v-else-if="job.result?.seedApplied">随机种子已传给模型。</p><div v-for="(url, index) in job.result?.assetUrls || []" :key="url"><img :src="url" alt="生成结果"><StudioImageExport v-if="job.result?.assetIds?.[index]" ref="exportPanels" :key="job.result.assetIds[index]" :asset-id="job.result.assetIds[index]" /></div></div><StudioGallery :assets="recentAssets" :loading="recentAssetsLoading" :error="recentAssetsError" @open="previewAsset = $event" /></main></div></fieldset><StudioAssetPreview v-if="previewAsset" :asset="previewAsset" :read-only="editingLocked" @close="previewAsset = null" @apply="applyInterrogated" @saved="onAssetPromptSaved" /><StudioHanddrawStyle v-if="handdrawPickerOpen" :model-id="modelId" :subject="scene.subject" @close="handdrawPickerOpen = false" @select="applyHanddraw" />
+      <div class="section-head spacing"><div><span class="eyebrow">02 / GENERATE</span><h2>生成设置</h2></div></div><label class="label">不希望出现的内容<textarea v-model="scene.negativePrompt" maxlength="2000" rows="2" placeholder="例如：模糊、文字水印"></textarea></label><label class="label">随机种子（可选）<input v-model.number="scene.seed" type="number" min="0" max="2147483647" step="1" placeholder="留空为随机"></label><p class="hint">负向词和种子的实际支持方式取决于模型，生成结果会注明实际处理方式。</p><div class="settings"><label class="label">生图模型<select v-model="modelId"><option v-for="item in providers" :key="item.modelId || '__env__'" :value="item.modelId || ''">{{ item.label }}</option></select></label><label class="label">画面比例<select v-model="ratio"><option v-for="item in ratios" :key="item" :value="item">{{ item }}</option></select></label><label class="label">生成数量<select v-model.number="count"><option v-for="value in 4" :key="value" :value="value">{{ value }} 张</option></select></label></div><p class="hint">生成数量对单页提交生效，每张都可能产生费用；批量提交每页生成 1 张。</p><p v-if="!ratios.length" class="hint">当前模型没有登记精确尺寸，请先在模型管理中配置。</p><div class="buttons"><button :disabled="busy || !scene.subject.trim()" @click="showPreview">预览提示词</button><button class="primary" :disabled="busy || !preview || !ratio" @click="generate">提交生成</button></div><p v-if="preview && previewNote" class="notice" role="status">{{ previewNote }}</p><pre v-if="preview" class="preview">{{ preview }}</pre><div v-if="job" class="job" role="status">任务状态：{{ job.status }} <span v-if="job.errorMessage">· {{ job.errorMessage }}</span><p v-if="job.result?.negativePromptMerged">负向词已合并到提示词。</p><p v-if="job.result?.seedIgnored">当前模型未应用随机种子。</p><p v-else-if="job.result?.seedApplied">随机种子已传给模型。</p><div v-for="(url, index) in job.result?.assetUrls || []" :key="url"><img :src="url" alt="生成结果"><StudioImageExport v-if="job.result?.assetIds?.[index]" ref="exportPanels" :key="job.result.assetIds[index]" :asset-id="job.result.assetIds[index]" /></div></div><StudioGallery :assets="recentAssets" :loading="recentAssetsLoading" :error="recentAssetsError" @open="previewAsset = $event" /></main></div></fieldset><StudioAssetPreview v-if="previewAsset" :asset="previewAsset" :read-only="editingLocked" @close="previewAsset = null" @apply="applyInterrogated" @saved="onAssetPromptSaved" /><StudioHanddrawStyle v-if="handdrawPickerOpen" :model-id="modelId" :subject="scene.subject" :read-only="editingLocked" @close="handdrawPickerOpen = false" @select="applyHanddraw" />
     <StudioLegacyHistory ref="historyPanel" @preview="previewAsset = $event" />
   </section>
 </template>

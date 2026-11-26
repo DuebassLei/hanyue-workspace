@@ -5,6 +5,9 @@ import { api, fetchBlobUrl } from '../../api/client'
 const props = defineProps({
   modelId: { type: String, default: '' },
   subject: { type: String, default: '' },
+  // 项目加载/提交期间主工作台会锁编辑，弹层在选择器之外渲染，必须自己再挡一次，
+  // 否则加载期间选的风格会 makeDirty，并被随后的新项目静默覆盖或写进旧项目草稿。
+  readOnly: { type: Boolean, default: false },
 })
 const emit = defineEmits(['close', 'select'])
 
@@ -115,6 +118,7 @@ function goPage(offset) {
 }
 function themeText() { return (props.subject || '').trim() || '自由创作' }
 async function choose(item) {
+  if (props.readOnly) return
   selected.value = item; composed.value = null; composeError.value = ''
   const seq = ++composeSeq
   composing.value = true
@@ -138,7 +142,7 @@ async function choose(item) {
 watch([colorId, accentColorId, () => props.modelId], () => { if (selected.value) choose(selected.value) }, { flush: 'sync' })
 
 function confirm() {
-  if (!composed.value || composedModelId.value !== (props.modelId || '__env__')) return
+  if (props.readOnly || !composed.value || composedModelId.value !== (props.modelId || '__env__')) return
   emit('select', {
     modelId: composedModelId.value,
     styleNumber: composed.value.style.number,
@@ -169,7 +173,7 @@ function confirm() {
       <p v-if="loading" class="hint">加载中…</p>
       <ul v-else class="styles">
         <li v-for="item in items" :key="item.number">
-          <button type="button" class="style" :class="{ selected: selected?.number === item.number }" @click="choose(item)">
+          <button type="button" class="style" :class="{ selected: selected?.number === item.number }" :disabled="readOnly" @click="choose(item)">
             <img v-if="thumb(item.number)" :src="thumb(item.number)" alt="" loading="lazy">
             <span v-else class="no-thumb">{{ item.referenceAvailable ? '参考图加载失败' : '无参考图' }}</span>
             <strong>{{ item.generationName }}</strong>
@@ -182,8 +186,8 @@ function confirm() {
       <section v-if="selected" class="compose">
         <h4>{{ selected.generationName }}</h4>
         <div class="color-row">
-          <label>主题色<select v-model="colorId"><option value="">不指定</option><option v-for="color in colors" :key="color.id" :value="color.id">{{ color.id }} · {{ color.nameZh }}</option></select></label>
-          <label>点缀色<select v-model="accentColorId"><option value="">不指定</option><option v-for="color in colors" :key="color.id" :value="color.id">{{ color.id }} · {{ color.nameZh }}</option></select></label>
+          <label>主题色<select v-model="colorId" :disabled="readOnly"><option value="">不指定</option><option v-for="color in colors" :key="color.id" :value="color.id">{{ color.id }} · {{ color.nameZh }}</option></select></label>
+          <label>点缀色<select v-model="accentColorId" :disabled="readOnly"><option value="">不指定</option><option v-for="color in colors" :key="color.id" :value="color.id">{{ color.id }} · {{ color.nameZh }}</option></select></label>
         </div>
         <p v-if="composing" class="hint">正在合成提示词…</p>
         <p v-if="composeError" class="alert" role="alert">{{ composeError }}</p>
@@ -193,7 +197,7 @@ function confirm() {
           <p v-if="composed.needReference && !composed.referenceAvailable" class="alert" role="alert">该风格需要参考图，但内置参考图文件缺失，提交会被拒绝。</p>
           <p v-else-if="composed.needReference" class="hint">该风格可能使用内置参考图；实际使用方式以所选模型能力和提交时的服务端预览为准。</p>
           <p v-if="confirmError" class="alert" role="alert">{{ confirmError }}</p>
-          <button type="button" class="primary" @click="confirm">使用该风格</button>
+          <button type="button" class="primary" :disabled="readOnly" @click="confirm">使用该风格</button>
         </template>
       </section>
     </div>

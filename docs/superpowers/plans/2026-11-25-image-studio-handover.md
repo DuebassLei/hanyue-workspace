@@ -93,14 +93,34 @@ python apps/api/import_image_studio_assets.py "<授权参考项目目录>" "<已
 
 ## 5.3 成品 ZIP 渲染与打包的真实浏览器验证（2026-11-26）
 
-工作台按钮尚未做端到端点击验收，但导出核心链路已在真实 Chromium 中用**未改动的源码**验证（esbuild 直接打包 `finishedExport.js` + `finishedZip.js`，跑真实 canvas 与 PNG 编码，不经过 API、不调用供应商）：
+工作台按钮已完成端到端点击验收（2026-11-26），导出核心链路也在真实 Chromium 中用**未改动的源码**验证（esbuild 直接打包 `finishedExport.js` + `finishedZip.js`，跑真实 canvas 与 PNG 编码，不经过 API、不调用供应商）：
 
-- 正常路径：乱序输入两页（第 2 页在前）→ 输出 `application/zip`，条目按页序命名为 `01-01-edited.png`、`02-01-edited.png`，两者 PNG 签名均为标准 8 字节。
-- 裁切规则生效：`square` 把 48×60 源图裁成 **48×48**；`original` 保持 **64×64**（读 IHDR 得到），说明不是原样拷贝。
+- 端到端点击：用生产构建 `dist/` 在 Chromium 打开 `/images?project=P1`（`dist` 构建时间晚于 `src/` 全部文件，已用 `find -newer` 校验，不是旧包），在 `fetch` 层 mock 后端（不触供应商），按钮处于可用态后点击「下载成品 ZIP（含文字排版）」→ 触发下载 `image-studio-finished.zip`，**落盘 1895 字节**；JSZip 解出 `01-01-edited.png`、`02-01-edited.png` 两条目录项，页序正确。
+- 落盘文件可信：两项 PNG 签名均为标准 8 字节；第 1 页 `square` 源自 64×64 → **64×64**，第 2 页 `original` 源自 48×60 → **48×60**，说明经过了真实渲染与裁切而非原样拷贝。
+- 顺带覆盖项目加载路径：这次是带 `?project=P1` 直接进入，真实浏览器里走通 `applyWorkspaceRoute` → `openProject`，侧栏显示「版本 1 · 第 1 页」，`initializing` 正常解锁（下载按钮可点即证明编辑锁已释放）。
+- 正常路径（组件级）：乱序输入两页（第 2 页在前）→ 输出 `application/zip`，条目按页序命名。
+- 裁切规则生效：`square` 把 48×60 源图裁成 **48×48**；`original` 保持 **64×64**（读 IHDR 得到）。
 - 负面路径：素材 404 → `第 1 页素材读取失败：404`；空清单 → `当前版本没有可导出的成品…`；伪造非 PNG → 被解码与签名校验拦下，报 `图片无法解码`。
-- 仍未验证：工作台按钮的端到端点击与文件落盘、超大图（>8192px 或 >1600 万像素）的内存峰值、取消在渲染中途的行为、真实 PostgreSQL 数据经 HTTP 的完整链路。
+- 仍未验证：超大图（>8192px 或 >1600 万像素）的内存峰值、取消在渲染中途的行为、真实 PostgreSQL 数据经 HTTP 的完整链路。
 
 临时 harness 与本地静态服务已删除，未提交。
+
+## 5.4 P6 旧链路退役的静态与测试复核（2026-11-26）
+
+对计划 P6 的验收项逐条落地，均在当前工作树实跑通过，不涉及供应商、不影响生产数据：
+
+- **旧生图入口**：`POST /ai/image-generations` 保留为显式 `410`（`endpoint_retired`），不再解析请求体、不入队、不碰供应商；前端 `src/` 与 `tests/` 中无任何对该路径的实际调用。`tests/test_image_job_submission.py`、`tests/test_optimizations.py` 断言状态码与错误码。
+- **旧路由**：`/image-studio-preview` 在前端 `router.js` 中为 redirect → `{ name: 'images', query, hash }`，由 `image-studio-formal-route`、`image-studio-router-behavior` 等测试锁定。
+- **角色候选可接受/拒绝**：`test_characters.py` 的 `test_accept_promotes_first_image_to_primary`、`test_reject_deletes_candidate_asset`、`test_regenerating_same_angle_evicts_old_candidate_asset`。
+- **贴图锚点与文生图区分**：`test_characters.py` 的 `test_generate_queues_anchored_job_and_tracks_pending`、`test_generate_without_anchor_is_text_to_image`。
+- **批量链与失败重试**：`test_image_studio_batch_atomicity / _concurrency / _lease` 覆盖批量原子性、并发与租约；`test_characters.py` 的 `test_character_image_job_failure_marks_pending`、`test_character_image_submission_failure_leaves_no_job`、`test_pending_with_deleted_asset_reports_failed_not_crash` 覆盖失败后待重试与不崩溃。
+- **分镜旧任务不覆盖新版本**：`test_storyboards.py` 的 `test_stale_storyboard_job_does_not_overwrite_retry`、`test_breakdown_appends_and_refuses_to_overwrite_scene`。
+- **文章封面/正文图片写回**：`test_wechat_mp.py` 走「封面素材 → 正文图 → draft/add」三步，并断言正文占位符被真实图片 URL 替换。
+- **旧任务可查看**：`test_image_studio_history.py` 的 `test_history_filters_owner_paginates_and_resolves_old_assets`。
+
+实跑结果：`test_characters / test_storyboards / test_image_studio_history / test_wechat_mp` 共 **67 passed**；`test_image_job_submission / test_optimizations / test_negative_prompt_pipeline` 共 **52 passed**；`test_image_studio_batch_atomicity / _concurrency / _lease` 共 **16 passed**；前端路由相关五文件（`image-studio-formal-route` 3、`image-studio-router-behavior` 2、`image-studio-handdraw-route` 5、`image-studio-project-query` 1、`image-studio-project-navigation` 20）共 **31 passed**；前端全量 **233 passed**。
+
+仍未在本节覆盖（无法在当前环境验证，不作通过）：旧库就地迁移与回滚演练、进程崩溃后的恢复扫描时延、Redis 多进程、真实供应商链路、素材商用/再分发权属。
 
 ## 6. 本次操作限制
 

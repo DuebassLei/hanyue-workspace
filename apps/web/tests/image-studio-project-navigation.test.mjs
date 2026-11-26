@@ -7,7 +7,7 @@ import { handdrawFinalPrompt } from '../src/features/image-studio/handdrawPrompt
 const source = readFileSync(new URL('../src/features/image-studio/ImageStudioWorkspace.vue', import.meta.url), 'utf8')
 const script = source.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm, '')
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
-const setup = new AsyncFunction('computed','reactive','shallowRef','watch','onMounted','onBeforeUnmount','onBeforeRouteLeave','onBeforeRouteUpdate','useRoute','useRouter','api','confirm','promptCategories','filterPrompts','handdrawRouteRequest','cleanHanddrawQuery','handdrawFinalPrompt','promptApply','ready', `${script}\nworkspaceReady=ready; return { project, projects, scene, dirty, error, openProject, createProject, exportPanels, applyWorkspaceRoute, status, handdraw, busy, editingLocked, initializing, beforeUnload, staleDraft, discardStaleDraft, saveProject, persistDraft, draftState, recentAssets, previewAsset, applyInterrogated, onAssetPromptSaved, load, refreshProjects, dispose: () => { disposed=true } }`)
+const setup = new AsyncFunction('computed','reactive','shallowRef','watch','onMounted','onBeforeUnmount','onBeforeRouteLeave','onBeforeRouteUpdate','useRoute','useRouter','api','confirm','promptCategories','filterPrompts','handdrawRouteRequest','cleanHanddrawQuery','handdrawFinalPrompt','promptApply','ready', `${script}\nworkspaceReady=ready; return { project, projects, scene, dirty, error, openProject, createProject, exportPanels, applyWorkspaceRoute, status, handdraw, busy, editingLocked, initializing, beforeUnload, staleDraft, discardStaleDraft, saveProject, persistDraft, draftState, draftBlocked: () => draftBlocked, projectLoading, applyHanddraw, clearHanddraw, recentAssets, previewAsset, applyInterrogated, onAssetPromptSaved, load, refreshProjects, dispose: () => { disposed=true } }`)
 async function make(api, ready = true, confirmation = async()=>true) {
   const route = reactive({ name: 'images', query: { project: 'B', foo: 'keep' }, hash: '#x' }); let guard, leaveGuard, mounted
   const router = { replace: async target => { route.query = target.query } }
@@ -131,8 +131,88 @@ test('create confirmation is invalidated by completed project switch', async () 
   release(true); await creating
   assert.equal(state.project.value.id, 'B'); assert.equal(posts, 0)
 })
-test('old failed draft save does not block reopened same project', async () => {
-  let reject; const gate = new Promise((_, r) => { reject = r })
+test('autosave cannot write the outgoing project draft while another project loads', async () => {
+  const puts = []
+  const { state } = await make({ put: async path => { puts.push(path); return {} } })
+  state.project.value = { id: 'A', revision: 1, pages: [] }
+  state.projectLoading.value = true
+  state.dirty.value = true
+  await state.persistDraft()
+  assert.deepEqual(puts, [])
+  state.projectLoading.value = false
+  state.dispose()
+})
+test('handdraw style cannot be applied while editing is locked', async () => {
+  const { state } = await make({}, false)
+  state.project.value = { id: 'A', revision: 1, pages: [] }
+  state.dirty.value = false
+  state.applyHanddraw({ modelId: '__env__', styleNumber: 'FA-001' })
+  assert.equal(state.dirty.value, false)
+  assert.equal(state.handdraw.value, null)
+  state.clearHanddraw()
+  assert.equal(state.dirty.value, false)
+  state.dispose()
+})
+test('transient autosave failure retries instead of blocking manual save', async () => {
+  const puts = []
+  const { state } = await make({
+    put: async path => {
+      puts.push(path)
+      if (path.endsWith('/draft')) throw new Error('network down')
+      return { id: 'A', revision: 2, title: 'A', pages: [], sharedSelections: {} }
+    },
+    get: async () => ({ items: [] }),
+  })
+  state.project.value = { id: 'A', revision: 1, title: 'A', pages: [] }
+  state.dirty.value = true
+  await state.persistDraft()
+  assert.match(state.draftState.value, /重试/)
+  assert.equal(state.draftBlocked(), false)
+  await state.saveProject()
+  assert.ok(puts.includes('/ai/image-studio/projects/A'))
+  state.dispose()
+})
+test('draft conflict pauses autosave and surfaces the server draft', async () => {
+  const serverDraft = { draft: { title: 'B' }, draftRevision: 3, draftToken: 'tok', pages: [], title: 'B', sharedSelections: {} }
+  const { state } = await make({
+    put: async () => { throw Object.assign(new Error('draft conflict'), { status: 409 }) },
+    get: async path => path.endsWith('/draft') ? serverDraft : { items: [] },
+  })
+  state.project.value = { id: 'A', revision: 1, title: 'A', pages: [] }
+  state.dirty.value = true
+  await state.persistDraft()
+  assert.equal(state.draftBlocked(), true)
+  assert.equal(state.staleDraft.value, serverDraft)
+  await state.saveProject()
+  assert.match(state.error.value, /冲突/)
+  state.dispose()
+})
+test('hung initial load releases the editor after a timeout', async () => {
+  const oldWindow = globalThis.window
+  const realSetTimeout = globalThis.setTimeout
+  globalThis.window = { addEventListener() {}, removeEventListener() {} }
+  globalThis.setTimeout = (fn, delay, ...args) => {
+    if (delay >= 15000) { realSetTimeout(fn, 0); return 0 }
+    return realSetTimeout(fn, delay, ...args)
+  }
+  try {
+    const { state, mounted, route } = await make({
+      get: (path, options) => new Promise((resolve, reject) => {
+        options?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })))
+      }),
+    }, false)
+    route.query = {}
+    void mounted()
+    for (let i = 0; i < 100 && state.editingLocked.value; i++) await new Promise(resolve => realSetTimeout(resolve, 10))
+    assert.equal(state.editingLocked.value, false)
+    assert.match(state.error.value, /超时/)
+    state.dispose()
+  } finally {
+    globalThis.setTimeout = realSetTimeout
+    globalThis.window = oldWindow
+  }
+})
+test('old failed draft save does not block reopened same project', async () => {  let reject; const gate = new Promise((_, r) => { reject = r })
   const { state } = await make({ put: () => gate, get: async path => path.endsWith('/draft') ? {draft:null} : path.endsWith('/latest-batch') ? {} : {id:'A',revision:1,title:'A',pages:[]} })
   state.project.value = {id:'A',revision:1,pages:[]}; state.dirty.value = true
   const pending = state.persistDraft(); state.dirty.value = false
