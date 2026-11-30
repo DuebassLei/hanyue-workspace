@@ -1,12 +1,12 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  本机开发一键启停：PostgreSQL + API + 前端（Windows PowerShell 原生版）。
+  本机开发一键启停：默认 SQLite + API + 前端（Windows PowerShell 原生版）。
 
 .DESCRIPTION
-  一条命令把「数据库 → 后端 → 前端」串起来，进程在后台运行，日志落在 infra\.dev\logs。
-  数据库复用 infra\scripts\dev-pg.ps1（自建集群或复用系统服务都支持），
-  因此不需要 Docker，也不影响系统里已有的库。
+  默认使用 SQLite；PostgreSQL 需自行管理，或显式使用 up db 启动本地实例。
+  进程在后台运行，日志落在 infra\.dev\logs。stop/restart all 不停止数据库；
+  需要停止本地 PostgreSQL 时显式指定 stop db。
 
   运行中的 PID 记在 infra\.dev\pids\*.json；stop 会连子进程一起结束
   （uvicorn --reload、npm → node 都是进程树）。
@@ -19,14 +19,14 @@
 
 .EXAMPLE
   cd infra
-  .\scripts\dev.ps1 up                 # 起库 + 后端 + 前端，等就绪后打印地址
-  .\scripts\dev.ps1 status             # 三个组件状态 + 端口 + 日志位置
+  .\scripts\dev.ps1 up                 # 启动应用，不管理 PostgreSQL
+  .\scripts\dev.ps1 status             # 当前数据库配置 + 应用状态
   .\scripts\dev.ps1 restart api        # 只重启后端（改 .env 后用）
-  .\scripts\dev.ps1 restart            # 全部重启（含数据库）
+  .\scripts\dev.ps1 restart            # 重启应用，不停止数据库
   .\scripts\dev.ps1 logs web -Tail 80  # 看前端日志
   .\scripts\dev.ps1 logs api -Follow   # 持续跟踪（Ctrl+C 退出）
-  .\scripts\dev.ps1 stop               # 全部停止
-  .\scripts\dev.ps1 stop -KeepDb       # 停应用，数据库留着
+  .\scripts\dev.ps1 stop               # 停止应用，数据库留着
+  .\scripts\dev.ps1 stop db            # 显式停止本地 PostgreSQL
 
 .NOTES
   本文件必须存为 UTF-8 with BOM：PowerShell 5.1 会把无 BOM 的脚本按 ANSI(GBK) 读取，
@@ -290,21 +290,30 @@ function Get-NpmCmd {
 # ── 各组件 ────────────────────────────────────────────────────
 
 function Get-DatabaseUrl {
-    # 以 API 真正会读的 apps\api\.env 为准；没有就按 infra\.env 的 PG 变量拼一个
+    # 与 config.py 的 _load_env_file 一致：进程变量优先；文件中首次出现的键生效。
+    $value = [Environment]::GetEnvironmentVariable('DATABASE_URL', 'Process')
+    if ($null -ne $value) { return $value }
     $apiEnv = Join-Path $ApiDir '.env'
-    if (Test-Path -LiteralPath $apiEnv) {
-        $line = Get-Content -LiteralPath $apiEnv -Encoding UTF8 |
-            Where-Object { $_ -match '^\s*DATABASE_URL\s*=' } | Select-Object -Last 1
-        if ($line) { return ($line -replace '^\s*DATABASE_URL\s*=', '').Trim().Trim('"').Trim("'") }
+    if (Test-Path -LiteralPath $apiEnv -PathType Leaf) {
+        foreach ($rawLine in (Get-Content -LiteralPath $apiEnv -Encoding UTF8)) {
+            $line = $rawLine.Trim()
+            if (-not $line -or $line.StartsWith('#') -or -not $line.Contains('=')) { continue }
+            if ($line.StartsWith('export ')) { $line = $line.Substring(7).Trim() }
+            $separator = $line.IndexOf('=')
+            if ($line.Substring(0, $separator).Trim() -ne 'DATABASE_URL') { continue }
+            $value = $line.Substring($separator + 1).Trim()
+            if ($value.Length -ge 2 -and $value[0] -eq $value[$value.Length - 1] -and
+                ($value[0] -eq '"' -or $value[0] -eq "'")) {
+                $value = $value.Substring(1, $value.Length - 2)
+            }
+            return $value
+        }
     }
-    $mode = Get-EnvValue 'PG_MODE' 'cluster'
-    $defaultPort = '5433'
-    if ($mode -eq 'service') { $defaultPort = '5432' }
-    $port = Get-EnvValue 'DEV_PG_PORT' $defaultPort
-    $user = Get-EnvValue 'DEV_POSTGRES_USER' 'hanyue'
-    $pass = Get-EnvValue 'DEV_POSTGRES_PASSWORD' 'hanyue_dev_pwd'
-    $db = Get-EnvValue 'DEV_POSTGRES_DB' 'hanyue'
-    return "postgresql+psycopg://$user`:$pass@127.0.0.1`:$port/$db"
+    return 'sqlite:///'
+}
+
+function Test-Postgres {
+    return (Get-DatabaseUrl) -match '^postgres(?:ql)?(?:\+[^:]+)?://'
 }
 
 function Get-DbTableCount {
@@ -312,9 +321,7 @@ function Get-DbTableCount {
     # 「服务在但角色/库没建」误判为就绪）。失败返回 -1。
     $python = Get-PythonExe
     $databaseUrl = Get-DatabaseUrl
-    if ($databaseUrl -notmatch '^postgresql') {
-        Fail "apps\api\.env 里的 DATABASE_URL 不是 PostgreSQL：$databaseUrl`n  本机开发请用 postgresql+psycopg://hanyue:hanyue_dev_pwd@127.0.0.1:5433/hanyue（.\scripts\dev-pg.ps1 write-env 可自动写回）"
-    }
+    if (-not (Test-Postgres)) { return -1 }
 
     # 探针写成文件再执行：PowerShell 5.1 把 -c 的字符串交给原生 exe 时会吃掉里面的双引号，
     # 内联多行 Python 会直接 SyntaxError。
@@ -323,15 +330,18 @@ function Get-DbTableCount {
     $code = @'
 import os, sys
 
-url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
+url = os.environ["DATABASE_URL"]
+if "://" in url:
+    scheme, rest = url.split("://", 1)
+    url = "postgresql://" + rest if scheme.startswith("postgres") else url
 try:
     import psycopg
     with psycopg.connect(url, connect_timeout=5) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema='public'")
             print(cur.fetchone()[0])
-except Exception as exc:
-    print(str(exc).splitlines()[0] if str(exc) else repr(exc), file=sys.stderr)
+except Exception:
+    print('Database connection failed', file=sys.stderr)
     sys.exit(1)
 '@
     [System.IO.File]::WriteAllText($probePath, $code, (New-Object System.Text.UTF8Encoding($false)))
@@ -356,18 +366,26 @@ except Exception as exc:
 function Start-Db {
     if (-not (Test-Path -LiteralPath $DevPg)) { Fail "缺少 $DevPg" }
     Write-Info '启动数据库（dev-pg.ps1 up）'
-    & $DevPg up
-    if ($LASTEXITCODE -ne 0) { Fail '数据库启动失败，先单独跑 .\scripts\dev-pg.ps1 up 看详细输出' }
+    # dev-pg 的输出含连接串和密码，不转发到控制台。
+    $global:LASTEXITCODE = 0
+    & $DevPg up *> $null
+    if ($LASTEXITCODE -ne 0) { Fail 'PostgreSQL 启动失败，请检查本机 PostgreSQL 配置。' }
+    if (-not (Test-Postgres)) {
+        Write-Ok 'PostgreSQL 管理命令已完成（当前 API 未配置 PostgreSQL）'
+        return
+    }
     $tables = Get-DbTableCount
     if ($tables -lt 0) {
-        Fail "数据库起来了但应用账号连不上。`n  跑 .\scripts\dev-pg.ps1 status 看细节；半初始化的集群用 .\scripts\dev-pg.ps1 reset 重建。"
+        Fail 'PostgreSQL 已启动，但 API 配置的数据库连接失败，请检查连接配置。'
     }
     Write-Ok "数据库就绪（public 下 $tables 张表$(if ($tables -eq 0) { '，启 API 时自动建表' })）"
 }
 
 function Stop-Db {
     if (-not (Test-Path -LiteralPath $DevPg)) { return }
-    & $DevPg down
+    $global:LASTEXITCODE = 0
+    & $DevPg down *> $null
+    if ($LASTEXITCODE -ne 0) { Fail 'PostgreSQL 停止失败，请检查本机 PostgreSQL 配置。' }
 }
 
 function Start-Api {
@@ -519,7 +537,7 @@ function Resolve-Targets([string]$Which) {
 
 function Invoke-Up([string]$Which) {
     $targets = Resolve-Targets $Which
-    if ($targets -contains 'db') { Start-Db }
+    if ($Which -eq 'db') { Start-Db }
     if ($targets -contains 'api') { Start-Api }
     if ($targets -contains 'web') { Start-Web }
 
@@ -541,7 +559,7 @@ function Invoke-Stop([string]$Which) {
     # 先停应用再停库：避免 API 在库消失的瞬间刷一屏连接错误
     if ($targets -contains 'web') { Stop-Web }
     if ($targets -contains 'api') { Stop-Api }
-    if (($targets -contains 'db') -and (-not $KeepDb)) {
+    if (($Which -eq 'db') -and (-not $KeepDb)) {
         Write-Info '停止数据库（数据保留）'
         Stop-Db
     }
@@ -553,15 +571,17 @@ function Invoke-Restart([string]$Which) {
     Write-Info "重启：$($targets -join ', ')"
     if ($targets -contains 'web') { Stop-Web }
     if ($targets -contains 'api') { Stop-Api }
-    if (($targets -contains 'db') -and (-not $KeepDb)) { Stop-Db }
+    if (($Which -eq 'db') -and (-not $KeepDb)) { Stop-Db }
     Start-Sleep -Milliseconds 500
     Invoke-Up $Which
 }
 
 function Invoke-Status {
-    Write-Info '数据库'
-    if (Test-Path -LiteralPath $DevPg) { & $DevPg status }
-    else { Write-Warn2 "缺少 $DevPg" }
+    Write-Info '数据库配置（当前环境；不代表已运行 API 的配置）'
+    $url = Get-DatabaseUrl
+    if ($url -match '^sqlite(?:\+[^:]+)?://') { Write-Host '  SQLite（无需启动数据库服务）' }
+    elseif (Test-Postgres) { Write-Host '  PostgreSQL（如需管理本地实例，请显式使用 db 目标）' }
+    else { Write-Host '  其他或无效 DATABASE_URL（请检查 API 配置）' }
 
     Write-Host ''
     Write-Info '应用'
@@ -622,13 +642,13 @@ function Show-Usage {
 本机开发一键启停（Windows PowerShell）
 
   cd infra
-  .\scripts\dev.ps1 up                 起库 + 后端 + 前端（已在跑的会跳过）
-  .\scripts\dev.ps1 status             三个组件的状态、端口、日志位置
-  .\scripts\dev.ps1 restart            全部重启（数据库也重启）
+  .\scripts\dev.ps1 up                 启动后端和前端，不管理 PostgreSQL
+  .\scripts\dev.ps1 status             当前数据库配置、应用状态、端口和日志
+  .\scripts\dev.ps1 restart            重启应用，不停止数据库
   .\scripts\dev.ps1 restart api        只重启后端
   .\scripts\dev.ps1 logs api -Follow   跟踪后端日志（Ctrl+C 退出）
-  .\scripts\dev.ps1 stop               全部停止
-  .\scripts\dev.ps1 stop -KeepDb       停应用，数据库留在后台
+  .\scripts\dev.ps1 stop               停止应用，数据库留在后台
+  .\scripts\dev.ps1 stop db            显式停止本地 PostgreSQL
   .\scripts\dev.ps1 down               等同于 stop -KeepDb
 
 目标（第二个参数）：all（默认）/ api / web / db
@@ -641,9 +661,10 @@ function Show-Usage {
   -Follow         logs 持续跟踪
   -TimeoutSec <n> 等待就绪的秒数（默认 180）
 
-端口与数据库由环境变量覆盖（也可写进 infra\.env）：
-  DEV_API_PORT（默认 8000）、DEV_WEB_PORT（默认 5173）
-  其余 PG 相关变量见 .\scripts\dev-pg.ps1 help
+DATABASE_URL 优先读取进程环境变量，再读取 apps\api\.env，均无则使用 SQLite。
+up db / stop db / restart db 显式管理本地 PostgreSQL；stop/restart all 不停止数据库。
+端口 DEV_API_PORT（默认 8000）、DEV_WEB_PORT（默认 5173）可写入环境或 infra\.env。
+本地 PG 管理变量见 .\scripts\dev-pg.ps1 help。
 
 日志：infra\.dev\logs\{api,web}.{out,err}.log、infra\.pgdev\server.log
 PID： infra\.dev\pids\{api,web}.json
