@@ -9,7 +9,8 @@
 |---|---|---|
 | Python | 3.12（≥3.10 可用） | 后端与 Worker 共用同一个虚拟环境 |
 | Node.js | ≥ 18 | 前端 Vite |
-| PostgreSQL | 16 / 17 | 本地开发两种来源任选：本机已装的服务，或脚本自建私有集群（见方式 A-1） |
+| SQLite | Python 内置 | 本机默认，无需单独服务，数据库文件默认 `apps/api/hanyue.db` |
+| PostgreSQL | 16 / 17，可选 | 本地可显式配置；生产必须使用 PostgreSQL（见方式 A-1） |
 | Docker / Compose | 可选 | 仅方式 A-2、方式 C 和 Docker 版 Redis 需要 |
 | Redis | 可选 | 不装就用 API 内置线程池 |
 
@@ -19,7 +20,11 @@
 
 ### 方式 A：本地开发（最简）
 
-数据库二选一，连接串格式完全相同，换来源不用改代码：
+本地默认 SQLite：没有 `DATABASE_URL` 时，API 自动使用 `apps/api/hanyue.db` 并在启动时建表，无需启动数据库服务。进程环境变量优先于 `apps/api/.env`；已有 `.env` 配置的 PostgreSQL 不会自动切换。复制 `.env.example` 不会覆盖已有 `.env`，请手动检查后再修改。
+
+Windows 可在仓库根目录运行 `./infra/scripts/dev.ps1 up` 一键启动应用；SQLite 无独立数据库进程。`up` / `stop` / `restart` 默认只管理应用，不启停 PostgreSQL；本地 PG 须显式使用 `./infra/scripts/dev.ps1 up db` 等命令。单人低并发适合 SQLite，多进程或生产环境请使用 PostgreSQL（生产门禁拒绝 SQLite）。切换连接串不会迁移数据；先备份数据库和 `apps/api/storage`，不要删除原数据库。
+
+如需 PostgreSQL，可选以下两种来源，连接串格式相同：
 
 | | A-1 本机 PostgreSQL（**不用容器**） | A-2 Docker 只起库 |
 |---|---|---|
@@ -98,6 +103,53 @@ $env:PG_MODE='service'; .\scripts\dev-pg.ps1 up
 `DEV_POSTGRES_USER` / `DEV_POSTGRES_PASSWORD` / `DEV_POSTGRES_DB`、
 `PGSUPERUSER` / `PGSUPERUSER_PASSWORD`、`PG_DATA_DIR`、`BOOTSTRAP_EMAIL`。
 
+#### A-1.1 起 PG 的正确顺序
+
+`dev.ps1` 的默认目标 `all` 虽然解析成 `db,api,web`，但启动数据库的调用只认**显式 `db` 目标**
+（`Start-Db` 判断 `$Which -eq 'db'`，不看 `$targets`）。所以「应用 + 数据库」要两条命令：
+
+```powershell
+cd infra
+.\scripts\dev.ps1 up db     # 1. 起 PostgreSQL；就绪时会打印 public 表数量
+.\scripts\dev.ps1 up        # 2. 起 API(8000) + Web(5173)
+```
+
+只跑 `up` 时，API 会在启动阶段报 `psycopg.errors.ConnectionTimeout` 并输出
+`Application startup failed`，随后 `dev.ps1` 打印「API 在 180 秒内没有就绪，已停止」。
+这不是代码问题，是 5433 上没有 PG 进程。
+
+#### A-1.2 本地 PG 常见故障
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 以为在用 PG，实际写进了 `apps/api/hanyue.db` | `.env` 里 `DATABASE_URL` 被注释；`config.py` 默认回落 `sqlite:///apps/api/hanyue.db`，**不报错** | 取消 `.env` 中该行注释；对比 `hanyue.db` 的修改时间与 `dev-pg.ps1 status` 的表数量交叉确认 |
+| `up db` 报 `pg_ctl: another server might be running` 或反复启动失败 | 上次被强杀，`infra/.pgdev/data/postmaster.pid` 残留 | 删除 `infra/.pgdev/data/postmaster.pid` 后重试 |
+| `dev.ps1 status` 只打印「PostgreSQL（如需管理本地实例，请显式使用 db 目标）」 | `status` 只显示**配置**和 api/web 进程，不探测 PG 是否在运行 | 查 PG 用 `.\scripts\dev-pg.ps1 status`（进程、端口、`public` 表数量） |
+| 连 5432 报 `hanyue` 密码认证失败 | 私有集群监听 5433；系统服务里没有 `hanyue` 角色 | 保持连接串为 5433；或 `$env:PG_MODE='service'` 让 `dev-pg` 在 5432 建角色与库（需 `postgres` 超级用户密码） |
+
+#### A-1.3 开发态登录账号的权限差异
+
+`POST /api/v1/auth/login` 只传 `subject` 时（需 `ALLOW_DEV_LOGIN=true`）会按需建号，
+新用户自动绑定 `member` 角色。而 `images.use` 只授予 editor / operator
+（`apps/api/app/core/rbac.py` 的 `_EDITOR_EXTRA`），`member` 的权限基座 `_CREATE_BASE`
+不含它。因此同一套代码下两个账号的表现不同：
+
+| 账号 | 角色 | 素材库 / 生图 / 贴纸 |
+|---|---|---|
+| 任意新建 subject（如 `local-dev`） | `member` | **403**（菜单可见但接口拒绝） |
+| `local-creator` | `member` + `superadmin` | 正常，superadmin 绕过权限点校验 |
+
+要验证图片工作室、生图、参考素材，用 `local-creator` 取 token：
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"subject":"local-creator"}'
+```
+
+> 这类「有入口没权限」的 403 不是 bug，是 RBAC 的既定分层。要调整，在角色管理页给
+> `member` 勾上 `images.use`，或把账号改成 editor / operator。
+
 ### 完整建表脚本 schema.sql
 
 `infra/postgres/schema.sql` 是**从 SQLAlchemy 模型自动生成的完整建表脚本**（模型表和索引），
@@ -154,8 +206,7 @@ python scripts/export_pg_schema.py -o ../../infra/postgres/schema.sql --check   
   `PG_MODE=service ./scripts/dev-pg.sh up` 用系统那个已经在跑的服务。
 - 库级设置、扩展都来自 `infra/postgres/init/01-init.sql`，与 Docker 版**同一份文件**，
   两边行为一致；改了这个文件要 `init-sql` 重跑一次才生效。
-- 连接串默认 `postgresql+psycopg://hanyue:hanyue_dev_pwd@127.0.0.1:5433/hanyue`，
-  与 `apps/api/.env` 里的默认值一致，所以走自建集群时 `.env` 不用改。
+- 自建集群连接串默认指向 `127.0.0.1:5433`；若要让 API 使用它，必须显式配置 `DATABASE_URL`。
 
 #### A-2 Docker 只起库
 
@@ -165,14 +216,14 @@ cd infra
 ./scripts/dev-db.sh status
 ```
 
-它会打印 `DATABASE_URL` 与 `REDIS_URL`，与 `apps/api/.env` 里的默认值一致。
+它会打印 `DATABASE_URL` 与 `REDIS_URL`；需要时显式配置到 API 环境。
 `./scripts/dev-db.sh bootstrap` 可一次完成「起库 + 建表 + 创建首个账号」。
 
 > A-1 与 A-2 抢同一个 5433 端口，**同时只能用一个**。切回 Docker 版前先
 > `./scripts/dev-pg.sh down`。
 
 后端**必须在 `apps/api` 目录启动**：`.env` 固定为 `apps/api/.env`，
-`DATABASE_URL` 里的相对 SQLite 路径（仅无 PG 时的兜底）也以该目录为基准。
+`DATABASE_URL` 里的相对 SQLite 路径也以该目录为基准。未配置时的默认路径是绝对路径。
 
 **Windows PowerShell**
 
@@ -312,7 +363,7 @@ shell / compose 注入的环境变量  >  apps/api/.env  >  代码默认值
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `DATABASE_URL` | `postgresql+psycopg://hanyue:hanyue_dev_pwd@127.0.0.1:5433/hanyue` | 本地由 `infra/scripts/dev-pg.sh up`（本机 PG）或 `dev-db.sh up`（Docker）提供；生产用 compose 的 `db`。SQLite 仅作无 PG 时的兜底 |
+| `DATABASE_URL` | SQLite：`apps/api/hanyue.db` 的绝对路径 | 本机默认；可显式选择 PostgreSQL，生产用 compose 的 `db` |
 | `SECRET_KEY` | `dev-only-change-me` | 令牌签名、凭据加密、上传会话签名；生产必须替换 |
 | `STORAGE_DIR` | `apps/api/storage` | 素材存储目录 |
 | `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 逗号分隔 |
