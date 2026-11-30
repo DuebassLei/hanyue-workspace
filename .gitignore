@@ -12,6 +12,7 @@ storage/
 .pytest_cache/
 .playwright-mcp/
 .screenshots/
+shots/
 .trae/
 .workbuddy/
 .superpowers/
@@ -36,3 +37,8 @@ infra/backups/
 
 # 本地临时输出
 apps/api/runout.txt
+
+# 图片工作室参考包原图：运行时只服务 gallery/thumbs 缩略图，原图（约 265MB）
+# 仅用于重生成缩略图，已归档到 storage/_archive/ 不入库。
+# 需要恢复时从 storage/_archive 拷回即可，MANIFEST.json 内含 sha256 可校验。
+apps/api/app/resources/image-studio-reference/gallery/img/
