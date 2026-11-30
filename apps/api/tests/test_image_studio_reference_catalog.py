@@ -60,6 +60,12 @@ def test_catalog_http_auth_and_thumbnail(client):
     image = client.get(url, headers=headers)
     assert image.status_code == 200
     assert image.headers['content-type'] == 'image/webp'
+    # 缩略图按 token 内容寻址，需带长效私有缓存并支持协商缓存。
+    assert image.headers['cache-control'] == 'private, max-age=2678400, immutable'
+    assert image.headers['etag'] == '"' + item['thumbnailUrl'].rsplit('/', 1)[-1] + '"'
+    cached = client.get(url, headers={**headers, 'If-None-Match': image.headers['etag']})
+    assert cached.status_code == 304
+    assert not cached.content
     assert client.get(base + '/thumbnail/' + '0' * 64, headers=headers).status_code == 404
     assert client.get(base, headers=headers, params={'kind': 'pose', 'limit': 101}).status_code == 422
 

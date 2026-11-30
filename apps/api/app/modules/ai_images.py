@@ -10,9 +10,9 @@ from sqlalchemy.exc import IntegrityError
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from zipfile import ZipFile, ZIP_DEFLATED
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from typing import Literal
 from sqlalchemy import select, update, delete
@@ -52,14 +52,25 @@ def image_studio_catalog_item(user: CurrentUser, kind: StudioKind, id: str = Que
 
 
 @router.get("/ai/image-studio/catalog/thumbnail/{token}", dependencies=[_IMAGE_USE])
-def image_studio_catalog_thumbnail(user: CurrentUser, token: str):
+def image_studio_catalog_thumbnail(user: CurrentUser, token: str, request: Request):
     from fastapi.responses import FileResponse
     from ..services.image_studio_reference_catalog import thumbnail_path
 
     path = thumbnail_path(token)
     if path is None:
         raise ApiError("not_found", "缩略图不存在", status_code=404)
-    return FileResponse(path, media_type="image/webp", headers={"X-Content-Type-Options": "nosniff"})
+    # token 即 sha256(identity)，同一 token 永远对应同一张图，可放心 immutable。
+    # 用 private 而非 public：响应受 images.use 鉴权约束，不能进共享缓存。
+    etag = f'"{token}"'
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=2678400, immutable",
+        "ETag": etag,
+    }
+    # 命中协商缓存时省掉一次文件读取与 28KB 传输。
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return FileResponse(path, media_type="image/webp", headers=headers)
 
 
 class StudioSelection(BaseModel):
